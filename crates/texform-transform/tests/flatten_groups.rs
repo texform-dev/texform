@@ -321,7 +321,9 @@ fn reports_actual_preserve_guard_blockers() {
     assert_eq!(outcome.report.guard_hits.declarative_scope, 1);
     assert_eq!(outcome.report.guard_hits.script_base, 1);
     assert_eq!(outcome.report.guard_hits.infix_scope, 1);
-    assert_eq!(outcome.report.guard_hits.command_contact, 2);
+    // `\overline{{\sum}}` is completely flattened once its outer slot wrapper is
+    // redirected, so only `\cos{A}` remains blocked by `command_contact`.
+    assert_eq!(outcome.report.guard_hits.command_contact, 1);
     assert_eq!(outcome.report.guard_hits.empty_group, 1);
     assert_eq!(outcome.report.guard_hits.lone_atom_spacing_char, 1);
     assert_eq!(outcome.report.guard_hits.leading_atom_spacing_char, 1);
@@ -704,12 +706,51 @@ fn groups_whose_splice_lets_a_command_read_an_omitted_argument_stay_in_every_str
             (&["base", "ams", "physics"], r"{\cos}(x)", r"{ \cos } ( x )"),
             (&["base", "ams", "physics"], r"\cos{}(x)", r"\cos { } ( x )"),
             (&["base", "ams", "physics"], r"{\qty}(a)", r"{ \qty } ( a )"),
-            (&["base", "ams", "physics"], r"{\exp}{x}", r"{ \exp } x"),
+            (
+                &["base", "ams", "physics"],
+                r"{\exp}{xy}^2",
+                r"{ \exp } { x y } ^ { 2 }",
+            ),
         ] {
             let outcome = run_flatten_groups_with_packages(packages, source, strategy);
             assert_eq!(outcome.text, expected, "{source}");
             assert!(outcome.report.guard_hits.argument_capture > 0, "{source}");
         }
+    }
+}
+
+#[test]
+fn cascading_group_unwraps_reach_local_fixed_point_in_one_pass() {
+    let packages = &["base", "ams", "physics"];
+    for (source, expected) in [
+        (r"{\exp}{x}", r"\exp x"),
+        (r"{\var}{x}", r"\var x"),
+        (r"{\var}{}", r"\var"),
+        (r"{\smqty}{}", r"\smqty"),
+        (r"{\curl}{\div}{x}", r"\curl \div x"),
+    ] {
+        let outcome = run_flatten_groups_with_packages(packages, source, FLATTEN_STRUCTURAL_ONLY);
+        assert_eq!(outcome.text, expected, "structural only: {source}");
+        assert_eq!(
+            outcome.report.guard_hits.argument_capture, 0,
+            "deferred groups that flatten on a later pass must not count as guard hits: {source}"
+        );
+        let again =
+            run_flatten_groups_with_packages(packages, &outcome.text, FLATTEN_STRUCTURAL_ONLY);
+        assert_eq!(again.text, outcome.text, "idempotent: {source}");
+    }
+
+    // With `preserve_rendered_spacing` on, command contact still retains the
+    // command-bearing groups after a trailing non-command brace group unwraps.
+    for (source, expected) in [
+        (r"{\exp}{x}", r"{ \exp } x"),
+        (r"{\var}{x}", r"{ \var } x"),
+        (r"{\curl}{\div}{x}", r"{ \curl } { \div } x"),
+    ] {
+        let outcome = run_flatten_groups_with_packages(packages, source, FLATTEN_STRICT);
+        assert_eq!(outcome.text, expected, "preserving spacing: {source}");
+        let again = run_flatten_groups_with_packages(packages, &outcome.text, FLATTEN_STRICT);
+        assert_eq!(again.text, outcome.text, "idempotent: {source}");
     }
 }
 

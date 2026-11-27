@@ -246,7 +246,7 @@ An idempotent pass (`src/finalize_ast/`) for profile-neutral AST representation 
 
 ### FlattenGroups
 
-A single recursive traversal (`visit` → `try_unwrap` in `src/flatten_groups/mod.rs`). For each node the visitor:
+Iterates bottom-up passes (`visit` → `try_unwrap` in `src/flatten_groups/mod.rs`) to a local fixed point so sibling unwraps that release a left-side guard converge within one invocation. Actions accumulate across passes while `guard_hits` are recorded from the final stable pass. For each node the visitor:
 
 1. Collects subtree-wide flags (`has_declarative`, `has_infix`, `has_delimited`) on the way down.
 2. Tracks the `in_env_body` context flag through `Slot::EnvBody` edges.

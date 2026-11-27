@@ -82,6 +82,12 @@ impl ReportRecorder {
         }
     }
 
+    /// Whether this recorder is collecting a report.
+    #[inline]
+    pub(crate) fn is_collecting(&self) -> bool {
+        self.report.is_some()
+    }
+
     /// Report accumulated by a collecting recorder.
     ///
     /// # Panics

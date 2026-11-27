@@ -251,10 +251,43 @@ pub struct FlattenGroupsGuardCounts {
     pub delimited_pair: usize,
 }
 
+impl FlattenGroupsActionCounts {
+    fn add_from(&mut self, other: &Self) {
+        self.removed_empty += other.removed_empty;
+        self.replaced_single_child += other.replaced_single_child;
+        self.inlined_multi_child += other.inlined_multi_child;
+        self.unwrapped_slot += other.unwrapped_slot;
+    }
+}
+
+impl FlattenGroupsGuardCounts {
+    fn add_from(&mut self, other: &Self) {
+        self.unknown_command_arguments += other.unknown_command_arguments;
+        self.argument_capture += other.argument_capture;
+        self.declarative_scope += other.declarative_scope;
+        self.script_base += other.script_base;
+        self.env_body += other.env_body;
+        self.infix_scope += other.infix_scope;
+        self.command_contact += other.command_contact;
+        self.command_contact_via_scripted_base += other.command_contact_via_scripted_base;
+        self.empty_group += other.empty_group;
+        self.lone_atom_spacing_char += other.lone_atom_spacing_char;
+        self.leading_atom_spacing_char += other.leading_atom_spacing_char;
+        self.trailing_atom_spacing_char += other.trailing_atom_spacing_char;
+        self.delimited_pair += other.delimited_pair;
+    }
+}
+
 /// Returns whether a group was spliced or a content slot was redirected.
 ///
 /// `parse_ctx` supplies the argument signatures used to decide whether a
 /// command could capture a token that splicing a group places after it.
+///
+/// Guards can depend on both preceding and following siblings (for example,
+/// `{\var}{x}` without `preserve_rendered_spacing` keeps `{\var}` while `{x}`
+/// is still a brace group, then unwraps `{x}` and makes `{\var}` eligible on
+/// the next pass). Because every mutating pass strictly removes at least one group,
+/// iterating to a local fixed point always terminates.
 pub fn run(
     ast: &mut Ast,
     parse_ctx: &ParseContext,
@@ -268,16 +301,59 @@ pub fn run(
     }
 
     let mut edges_buf = Vec::new();
-    visit(
-        ast,
-        ast.root(),
-        false,
-        parse_ctx,
-        guards,
-        recorder,
-        &mut edges_buf,
-    )
-    .changed
+    let mut any_changed = false;
+    let collecting = recorder.is_collecting();
+    loop {
+        if !collecting {
+            let changed = visit(
+                ast,
+                ast.root(),
+                false,
+                parse_ctx,
+                guards,
+                recorder,
+                &mut edges_buf,
+            )
+            .changed;
+            if !changed {
+                return any_changed;
+            }
+            any_changed = true;
+            if !has_any_brace_group(ast, ast.root()) {
+                return true;
+            }
+            continue;
+        }
+
+        // Accumulate every flattening action across passes, but record
+        // `guard_hits` only from the final stable pass so retained groups are
+        // counted once and temporarily deferred groups are not counted at all.
+        let mut round_recorder = ReportRecorder::collecting();
+        let changed = visit(
+            ast,
+            ast.root(),
+            false,
+            parse_ctx,
+            guards,
+            &mut round_recorder,
+            &mut edges_buf,
+        )
+        .changed;
+        let round_report = round_recorder.into_report().flatten_groups;
+        recorder.flatten_groups(|report| {
+            report.actions.add_from(&round_report.actions);
+            if !changed {
+                report.guard_hits.add_from(&round_report.guard_hits);
+            }
+        });
+        if !changed {
+            return any_changed;
+        }
+        any_changed = true;
+        if !has_any_brace_group(ast, ast.root()) {
+            return true;
+        }
+    }
 }
 
 fn has_any_brace_group(ast: &Ast, node: NodeId) -> bool {
