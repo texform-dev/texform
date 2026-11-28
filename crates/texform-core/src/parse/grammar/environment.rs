@@ -12,6 +12,7 @@ use crate::parse::result::Span;
 use crate::parse::tree::{self, ParsedNode};
 
 use super::command::downgrade_inner_arg_abort;
+use super::math::MathListKind;
 use super::other_mode;
 
 /// Whether `\\` inside environment `name` skips spaces before its `[...]`
@@ -102,7 +103,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             let (body, eof_reported) = p.with_env(open_env, row_break_skips, |p| {
                 p.with_context("environment body", body_start_byte, |p| {
                     let children = match body_mode {
-                        ContentMode::Math => p.parse_math_content()?,
+                        ContentMode::Math => p.parse_math_content(MathListKind::RowBreaking)?,
                         ContentMode::Text => p.parse_text_content()?,
                     };
                     let body_span = p.cursor.span_of_range(body_start_pos..p.cursor.pos());

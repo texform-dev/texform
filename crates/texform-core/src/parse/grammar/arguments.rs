@@ -21,6 +21,7 @@ use crate::parse::parser::{PResult, ParseAbort, RecoveryHint, TokenParser};
 use crate::parse::result::Span;
 use crate::parse::tree::{self, ParsedNode, TrackedArgSlot};
 
+use super::math::MathListKind;
 use super::scalar;
 
 /// Wrap a parsed content node in the [`ArgumentValue`] matching `kind`.
@@ -1068,7 +1069,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         self.with_context_span(context_label, surface_span, |p| {
             p.with_sub_cursor(sub, |p| {
                 let items = match mode {
-                    ContentMode::Math => p.parse_math_content()?,
+                    ContentMode::Math => p.parse_math_content(MathListKind::RowBreaking)?,
                     ContentMode::Text => p.parse_text_content()?,
                 };
 

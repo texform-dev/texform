@@ -37,15 +37,85 @@ fn is_script_operand_boundary(token: Option<Token<'_>>) -> bool {
         )
 }
 
-/// Returns `true` when `node` ends an alignment cell (`&`, `\\`, `\cr`,
-/// `\newline`). Cell separators never bind following scripts.
+/// Returns `true` when `node` separates cells, rows, or delimited segments
+/// (`&`, `\\`, `\cr`, `\newline`, and known `\middle`, `\hline`,
+/// `\hdashline`). Separators never bind following scripts, wherever they
+/// appear in a list, so a script after them starts an empty-base item.
 #[inline]
 fn is_cell_separator(node: &SyntaxNode) -> bool {
     match node {
         SyntaxNode::AlignmentTab => true,
-        SyntaxNode::Command { name, .. } => matches!(name.as_str(), "\\" | "cr" | "newline"),
+        SyntaxNode::Command { name, known, .. } => match name.as_str() {
+            "\\" | "cr" | "newline" => true,
+            "middle" | "hline" | "hdashline" => *known,
+            _ => false,
+        },
         _ => false,
     }
+}
+
+/// Syntactic position of a math list, which decides the list boundaries that
+/// end an infix scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MathListKind {
+    /// Formula root, brace groups, and inline math: only `&` and `\cr` split
+    /// the list, because `\\` outside an alignment is a line break penalty.
+    Plain,
+    /// Environment bodies and command content arguments, which may hold
+    /// alignment rows: `\\` and row-start rules also split the list.
+    RowBreaking,
+    /// `\left...\right` content: `\middle` also splits the list.
+    Delimited,
+}
+
+/// List boundary recognized by [`TokenParser::is_math_boundary`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MathBoundaryKind {
+    AlignmentTab,
+    Cr,
+    RowBreak,
+    RowRule,
+    Middle,
+}
+
+impl MathBoundaryKind {
+    /// Whether a rule command right after this boundary is a row-start rule.
+    #[inline]
+    pub(crate) fn starts_row(self) -> bool {
+        matches!(self, Self::RowBreak | Self::Cr | Self::RowRule)
+    }
+
+    /// Classify a math command named `name` as a boundary of a `list_kind`
+    /// list. Callers must also require the command to be known in math mode.
+    pub(crate) fn for_command(
+        name: &str,
+        list_kind: MathListKind,
+        at_row_start: bool,
+    ) -> Option<Self> {
+        Some(match (name, list_kind) {
+            ("cr", _) => Self::Cr,
+            ("\\", MathListKind::RowBreaking) => Self::RowBreak,
+            ("hline" | "hdashline", MathListKind::RowBreaking) if at_row_start => Self::RowRule,
+            ("middle", MathListKind::Delimited) => Self::Middle,
+            _ => return None,
+        })
+    }
+}
+
+/// Wrap a segment's `Infix` in the segment container: an implicit math group
+/// whose sole child is the `Infix`, spanning exactly the `Infix`.
+fn wrap_segment_infix(infix: ParsedNode) -> ParsedNode {
+    let span = infix.span;
+    let (node, tree) = infix.into_span_tree();
+    ParsedNode::with_kids(
+        SyntaxNode::Group {
+            mode: ContentMode::Math,
+            kind: GroupKind::Implicit,
+            children: vec![node],
+        },
+        span,
+        vec![tree],
+    )
 }
 
 /// Empty implicit group used as a synthetic script base at byte offset `pos`.
@@ -94,13 +164,23 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
     /// Returns `true` if `name` is registered as an infix command in either mode.
     #[inline]
     pub(super) fn is_infix_command(&self, name: &str) -> bool {
-        self.ctx
-            .lookup_command(name, ContentMode::Math)
-            .is_some_and(|meta| meta.kind == CommandKind::Infix)
+        self.is_math_infix_command(name)
             || self
                 .ctx
                 .lookup_command(name, ContentMode::Text)
                 .is_some_and(|meta| meta.kind == CommandKind::Infix)
+    }
+
+    /// Returns `true` if `name` is registered as an infix command in math mode.
+    ///
+    /// Math content loops stop only on math-mode infix commands, so every stop
+    /// they report is consumed by an infix tail; a text-only infix command is
+    /// parsed as an ordinary item and reports a mode error.
+    #[inline]
+    fn is_math_infix_command(&self, name: &str) -> bool {
+        self.ctx
+            .lookup_command(name, ContentMode::Math)
+            .is_some_and(|meta| meta.kind == CommandKind::Infix)
     }
 
     /// Single source of truth for math content loop stop boundaries.
@@ -109,52 +189,131 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         if is_math_hard_stop(token, self.math_stop()) {
             return true;
         }
-        matches!(token, Some(Token::ControlSeq(name)) if self.is_infix_command(name))
+        matches!(token, Some(Token::ControlSeq(name)) if self.is_math_infix_command(name))
     }
 
-    /// Parse math content items plus an optional infix tail.
+    /// Classify the next token as a list boundary of a `list_kind` list.
+    ///
+    /// Only known math commands are boundaries, so unknown commands under an
+    /// empty context never split a list. `at_row_start` tells whether a rule
+    /// command would start a row (list start or right after a row boundary);
+    /// a rule in the middle of a cell is ordinary content.
+    fn is_math_boundary(
+        &self,
+        list_kind: MathListKind,
+        at_row_start: bool,
+    ) -> Option<MathBoundaryKind> {
+        let name = match self.cursor.peek()? {
+            Token::Alignment => return Some(MathBoundaryKind::AlignmentTab),
+            Token::ControlSeq(name) => name,
+            _ => return None,
+        };
+        let kind = MathBoundaryKind::for_command(name, list_kind, at_row_start)?;
+        self.ctx
+            .lookup_command(name, ContentMode::Math)
+            .is_some()
+            .then_some(kind)
+    }
+
+    /// Parse a math list as segments separated by `list_kind` boundaries.
+    ///
+    /// Each segment holds at most one infix, whose scope is that segment. In a
+    /// list with at least one boundary, a segment's `Infix` is wrapped in a
+    /// segment container (an implicit math group holding only the `Infix`), so
+    /// the `Infix` stays the sole child of its container; a list without
+    /// boundaries returns `[Infix]` directly. Boundary nodes stay direct list
+    /// children.
     ///
     /// Consumes leading and trailing insignificant whitespace so the enclosing
     /// span covers the full padded math sequence.
-    pub(super) fn parse_math_content(&mut self) -> PResult<Vec<ParsedNode>> {
+    pub(super) fn parse_math_content(
+        &mut self,
+        list_kind: MathListKind,
+    ) -> PResult<Vec<ParsedNode>> {
         self.with_recursion(|p| {
-            p.cursor.skip_ws();
-            let content_start = p.cursor.byte_pos();
-            let mut leading = Vec::new();
+            let mut out: Vec<ParsedNode> = Vec::new();
+            let mut has_boundary = false;
+            let mut at_row_start = true;
 
             loop {
                 p.cursor.skip_ws();
-                if p.is_math_stop(p.cursor.peek()) {
+                let round_start = p.cursor.pos();
+                if is_math_hard_stop(p.cursor.peek(), p.math_stop()) {
                     break;
                 }
-                let cp = p.checkpoint();
-                match p.parse_math_item() {
-                    Ok(item) => leading.push(item),
-                    Err(abort) => {
-                        let recovered = p.recover_item(cp, abort.hint, ContentMode::Math)?;
-                        leading.push(recovered);
-                    }
-                }
-            }
 
-            if let Some(Token::ControlSeq(name)) = p.cursor.peek()
-                && let Some(meta) = p.ctx.lookup_command(name, ContentMode::Math)
-                && meta.kind == CommandKind::Infix
-            {
-                let args_spec = meta.argspec.args;
-                let infix_node = p.parse_infix_tail(leading, content_start, name, args_spec)?;
-                p.cursor.skip_ws();
-                return Ok(vec![infix_node]);
+                if let Some(boundary) = p.is_math_boundary(list_kind, at_row_start) {
+                    if !has_boundary {
+                        has_boundary = true;
+                        // Only an infix tail produces an `Infix` item, and it
+                        // consumes its whole segment, so a sole `Infix` is the
+                        // first segment's infix.
+                        if out.len() == 1 && matches!(out[0].node, SyntaxNode::Infix { .. }) {
+                            let infix = out.pop().expect("checked len == 1");
+                            out.push(wrap_segment_infix(infix));
+                        }
+                    }
+                    let cp = p.checkpoint();
+                    let node = match p.parse_math_item() {
+                        Ok(node) => node,
+                        Err(abort) => p.recover_item(cp, abort.hint, ContentMode::Math)?,
+                    };
+                    out.push(node);
+                    at_row_start = boundary.starts_row();
+                    debug_assert!(p.cursor.pos() > round_start);
+                    continue;
+                }
+
+                let seg_start = out.len();
+                let segment_start = p.cursor.byte_pos();
+                loop {
+                    p.cursor.skip_ws();
+                    if p.is_math_stop(p.cursor.peek())
+                        || p.is_math_boundary(list_kind, false).is_some()
+                    {
+                        break;
+                    }
+                    let cp = p.checkpoint();
+                    let item = match p.parse_math_item() {
+                        Ok(item) => item,
+                        Err(abort) => p.recover_item(cp, abort.hint, ContentMode::Math)?,
+                    };
+                    out.push(item);
+                }
+                if out.len() > seg_start {
+                    at_row_start = false;
+                }
+
+                if let Some(Token::ControlSeq(name)) = p.cursor.peek()
+                    && let Some(meta) = p.ctx.lookup_command(name, ContentMode::Math)
+                    && meta.kind == CommandKind::Infix
+                {
+                    let args_spec = meta.argspec.args;
+                    let leading = out.split_off(seg_start);
+                    let infix_node =
+                        p.parse_infix_tail(list_kind, leading, segment_start, name, args_spec)?;
+                    at_row_start = false;
+                    out.push(if has_boundary {
+                        wrap_segment_infix(infix_node)
+                    } else {
+                        infix_node
+                    });
+                }
+                debug_assert!(p.cursor.pos() > round_start);
             }
 
             p.cursor.skip_ws();
-            Ok(leading)
+            Ok(out)
         })
     }
 
     /// Parse the infix command head, its arguments, and its right-hand item list.
+    ///
+    /// The right operand ends at a hard stop or a `list_kind` boundary; a
+    /// second math infix in the same segment is ambiguous.
     fn parse_infix_tail(
         &mut self,
+        list_kind: MathListKind,
         leading: Vec<ParsedNode>,
         content_start: usize,
         name: &'src str,
@@ -174,13 +333,15 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             let before_ws = self.cursor.pos();
             self.cursor.skip_ws();
 
-            if is_math_hard_stop(self.cursor.peek(), self.math_stop()) {
+            if is_math_hard_stop(self.cursor.peek(), self.math_stop())
+                || self.is_math_boundary(list_kind, false).is_some()
+            {
                 self.cursor.set_pos(before_ws);
                 break;
             }
 
             if let Some(Token::ControlSeq(second_name)) = self.cursor.peek()
-                && self.is_infix_command(second_name)
+                && self.is_math_infix_command(second_name)
             {
                 let err_span = self.cursor.peek_span();
                 return self.fail_err(
@@ -245,9 +406,9 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             self.parse_math_atom()?
         };
 
-        // Alignment tabs, row breaks, and declarative commands do not produce
-        // a math atom; following scripts start with an empty base instead of
-        // attaching to them.
+        // Separators and declarative commands do not produce a math atom;
+        // following scripts start with an empty base instead of attaching to
+        // them.
         if is_cell_separator(&base.node) || matches!(base.node, SyntaxNode::Declarative { .. }) {
             return Ok(base);
         }

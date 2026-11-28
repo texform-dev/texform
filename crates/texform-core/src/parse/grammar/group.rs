@@ -8,6 +8,8 @@ use crate::parse::diagnostics;
 use crate::parse::parser::{MathStop, PResult, ParseAbort, RecoveryHint, TokenParser};
 use crate::parse::tree::{self, ParsedNode};
 
+use super::math::MathListKind;
+
 impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
     /// Parse an explicit `{...}` brace group in `mode`.
     ///
@@ -23,7 +25,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
 
         let Some(result) = self.with_group(|p| {
             let children = match mode {
-                ContentMode::Math => p.parse_math_content()?,
+                ContentMode::Math => p.parse_math_content(MathListKind::Plain)?,
                 ContentMode::Text => p.parse_text_content()?,
             };
 
@@ -134,7 +136,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                     }
                 };
 
-                let children = p.parse_math_content()?;
+                let children = p.parse_math_content(MathListKind::Delimited)?;
 
                 if p.cursor.eat(Token::ControlSeq("right")).is_none() {
                     let span = p.cursor.span_of_range(group_start_pos..p.cursor.pos());
@@ -183,7 +185,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             let start_pos = p.cursor.pos();
             let opener_span = p.expect(Token::MathShift, "'$'")?;
 
-            let children = p.parse_math_content()?;
+            let children = p.parse_math_content(MathListKind::Plain)?;
 
             if p.cursor.eat(Token::MathShift).is_none() {
                 if p.cursor.is_at_end() {
@@ -217,7 +219,9 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             let start_pos = p.cursor.pos();
             p.cursor.bump(); // consume `\(`
 
-            let children = p.with_math_stop(MathStop::ControlParen, |p| p.parse_math_content())?;
+            let children = p.with_math_stop(MathStop::ControlParen, |p| {
+                p.parse_math_content(MathListKind::Plain)
+            })?;
 
             if p.cursor.eat(Token::ControlSeq(")")).is_none() {
                 let err_span = p.cursor.peek_span();

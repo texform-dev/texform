@@ -3,6 +3,7 @@ mod context;
 pub(crate) mod cursor;
 pub(crate) mod diagnostics;
 mod grammar;
+mod infix_scope;
 pub(crate) mod parser;
 pub(crate) mod recovery;
 mod result;
@@ -25,6 +26,8 @@ pub use context::{
 };
 pub(crate) use grammar::scalar::validate_scalar_argument;
 pub use grammar::scalar::{is_backtracking_optional_scalar, optional_scalar_reads};
+#[doc(hidden)]
+pub use infix_scope::{InfixScopeViolation, check_no_crossing_infix_boundaries};
 pub use result::{
     ParseDiagnostic, ParseDiagnosticContext, ParseDiagnosticKind, ParseError, ParseResult, Span,
 };

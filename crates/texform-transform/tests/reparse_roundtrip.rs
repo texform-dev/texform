@@ -238,6 +238,23 @@ fn handwritten_inputs_round_trip() {
         r"\mathbf{{{\rm{ab}}}}",
         r"{\rm{ }}",
         r"T_{\rm{eff}}",
+        // Infix scopes end at alignment cells, rows, and `\middle` segments.
+        r"\begin{matrix} a \over b & c \end{matrix}",
+        r"\begin{matrix} a & b \over c \\ d \end{matrix}",
+        r"\begin{matrix} a \over b \\ c \end{matrix}",
+        r"\begin{matrix} a \over b & c \over d \end{matrix}",
+        r"\begin{matrix} a \over b \newline c \end{matrix}",
+        r"\left( a \over b \middle| c \right)",
+        r"\left( a \middle| b \over c \right)",
+        r"\left( a, b \atop c \middle| z \right)",
+        r"\matrix{a \over b & c \cr d}",
+        r"\pmatrix{a \over b & c}",
+        r"\sum_{\substack{a \over b \\ c}} x",
+        r"\begin{array}{c}\hline a \over b \\ \hline c\end{array}",
+        r"\begin{array}{c}\hline a \over b\end{array}",
+        r"a \over b \\ c",
+        r"\sqrt{a \over b \\ c}",
+        r"\sqrt{a \\ b \over c}",
     ];
     for lane in lanes() {
         assert_round_trips(&lane, inputs);
@@ -259,6 +276,8 @@ fn physics_inputs_round_trip() {
         r"\qty[{a[b}]",
         r"\qty(a{\big(}b{\big)}c)",
         r"\qty|a{\big|}b|",
+        // The infix scope ends at the row break inside the fence argument.
+        r"\mqty(a \over b \\ c)",
     ];
     let mut derivatives = Vec::new();
     for command in ["dv", "pdv", "fdv"] {

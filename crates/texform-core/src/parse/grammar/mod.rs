@@ -15,6 +15,8 @@ use crate::lexer::Token;
 use crate::parse::diagnostics;
 use crate::parse::parser::{PResult, RecoveryHint, TokenParser};
 use crate::parse::tree::{self, ParsedNode};
+pub(super) use math::MathBoundaryKind;
+pub(super) use math::MathListKind;
 
 /// Return the opposite [`ContentMode`].
 #[inline]
@@ -34,7 +36,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
     pub(crate) fn parse_root(&mut self, mode: ContentMode) -> PResult<ParsedNode> {
         let start_pos = self.cursor.pos();
         let children = match mode {
-            ContentMode::Math => self.parse_math_content()?,
+            ContentMode::Math => self.parse_math_content(MathListKind::Plain)?,
             ContentMode::Text => self.parse_text_content()?,
         };
 
