@@ -5,7 +5,7 @@
 ///
 /// This order is used for the default selection, stable `from_packages` lists
 /// on merged records, and deterministic rule metadata. Actual package loading
-/// follows the caller's request order (with `base` always first), so a later
+/// follows the caller's request order (with `base` first when requested), so a later
 /// package overrides an earlier incompatible definition.
 pub const IMPORT_ORDER: [&str; 13] = [
     "base",
