@@ -159,6 +159,15 @@ fn generated_inputs_round_trip() {
 fn design_examples_reach_the_expected_output_in_one_run() {
     let default = lane("default");
     for engine in &default.engines {
+        let empty_group = if engine
+            .default_config()
+            .flatten_groups
+            .preserve_rendered_spacing
+        {
+            "x { } y"
+        } else {
+            "x y"
+        };
         for (source, expected) in [
             (r"\overline{{{\Psi}}}", r"\overline { \Psi }"),
             (r"\mathrel{{\mathrel{=}}}", r"\mathrel { = }"),
@@ -167,7 +176,9 @@ fn design_examples_reach_the_expected_output_in_one_run() {
                 r"\begin {matrix} \frac { q } { b } \end {matrix}",
             ),
             (r"y = 1, \mathrm{{}} z", "y = 1 , z"),
-            (r"x{\rm{ }}y", "x y"),
+            // LowerAttributes leaves the author's empty brace group bare for
+            // FlattenGroups, which keeps it when preserving rendered spacing.
+            (r"x{\rm{ }}y", empty_group),
             (
                 r"\begin{array}{r}{\mathrm{{\mathcal{L}}}=x}\end{array}",
                 r"\begin {array} {r} { \mathcal { L } = x } \end {array}",

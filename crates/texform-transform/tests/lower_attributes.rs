@@ -195,11 +195,9 @@ fn alignment_separators_end_declarative_scope() {
         r"\begin{pmatrix} 0 & i \mathbf{1} \\ 0 & 0 \end{pmatrix}",
         packages,
     );
-    serialized_with_packages(
-        r"\substack{\rm a \\ b}",
-        r"\substack{\mathrm{a} \\ b}",
-        packages,
-    );
+    // A command argument may or may not be an alignment, so a declarative
+    // scope crossing its `\\` keeps its source form.
+    serialized_with_packages(r"\substack{\rm a \\ b}", r"\substack{\rm a \\ b}", packages);
     // A declaration without a prefix must be emitted again in a later cell.
     serialized_with_packages(
         r"\begin{array}{ccc} \displaystyle a & b & \displaystyle c \end{array}",
@@ -354,7 +352,13 @@ const SCOPE_CASES: &[ScopeCase] = &[
     kept(r"\text{{\cal x} y}", "cal", 'x', 'y'),
     kept(r"\text{{\mit x} y}", "mit", 'x', 'y'),
     kept(r"\text{{\oldstyle 1}2}", "oldstyle", '1', '2'),
-    kept(r"{\scriptstyle {\large x}} y", "scriptstyle", 'x', 'y'),
+    normalized(
+        r"{\scriptstyle {\large x}} y",
+        r"{\scriptstyle \large x} y",
+        "scriptstyle",
+        'x',
+        'y',
+    ),
     kept(r"{\scriptstyle x}{\large y}z", "scriptstyle", 'x', 'z'),
     normalized(
         r"\mathbf{\scriptstyle x}y",
@@ -379,7 +383,7 @@ const SCOPE_CASES: &[ScopeCase] = &[
     ),
     normalized(
         r"{\bf \large \scriptstyle x} y",
-        r"{\scriptstyle \large \mathbf{x}} y",
+        r"\mathbf { \scriptstyle \large x } y",
         "scriptstyle",
         'x',
         'y',
@@ -951,19 +955,19 @@ fn math_font_prefix_keeps_sibling_size_outside_the_wrapper() {
     let cases = [
         (
             r"\bf\large x\rm y",
-            r"\mathbf { \large x } \mathrm { \large y }",
+            r"\large \mathbf { x } \mathrm { y }",
             "xy",
             "",
         ),
         (
             r"{\bf\large x\rm y}z",
-            r"{ \mathbf { \large x } \mathrm { \large y } } z",
+            r"{ \large \mathbf { x } \mathrm { y } } z",
             "xy",
             "z",
         ),
         (
             r"\bf\large x{\rm y}z",
-            r"\mathbf { \large x } \mathrm { \large y } \mathbf { \large z }",
+            r"\large \mathbf { x } \mathrm { y } \mathbf { z }",
             "xyz",
             "",
         ),
@@ -989,7 +993,7 @@ fn math_font_prefix_keeps_sibling_size_outside_the_wrapper() {
     for_each_profile(
         r"\bf\large x\rm y",
         SCOPE_PACKAGES,
-        r"\mathbf { \large x } \mathrm { \large y }",
+        r"\large \mathbf { x } \mathrm { y }",
         |ast, _| {
             assert_prefix_scopes(ast, "mathbf", 'x', 'y');
             assert_prefix_scopes(ast, "mathrm", 'y', 'x');
@@ -1263,4 +1267,445 @@ fn declaratives_before_scripts_preserve_attributes() {
     ] {
         for_each_profile(source, packages, expected, |_, _| {});
     }
+}
+
+const BOUNDARY_PACKAGES: &[&str] = &["base", "ams", "braket", "textmacros"];
+
+fn lower_only(packages: &[&str], src: &str) -> String {
+    let parse_ctx = ParseContext::from_packages(packages);
+    let mut ast = parse_to_ast(&parse_ctx, src);
+    let mut recorder = texform_transform::report::ReportRecorder::disabled();
+    texform_transform::lower_attributes::run(
+        &mut ast,
+        &parse_ctx,
+        &LowerAttributesConfig::ENABLED,
+        &mut recorder,
+    );
+    ast.assert_invariants();
+    let once = serialize(&ast);
+    let mut again = ast.clone();
+    texform_transform::lower_attributes::run(
+        &mut again,
+        &parse_ctx,
+        &LowerAttributesConfig::ENABLED,
+        &mut recorder,
+    );
+    assert_eq!(again.to_syntax_root(), ast.to_syntax_root(), "L6 {src}");
+    once
+}
+
+fn assert_lowered_and_normalized(packages: &[&str], cases: &[(&str, &str, &str)]) {
+    let config = Profile::Authoring.default_transform_config();
+    for &(source, lowered, normalized) in cases {
+        assert_eq!(
+            lower_only(packages, source),
+            canonical(packages, lowered),
+            "LA-only {source}"
+        );
+        let actual = run_configured(source, packages, Profile::Authoring, &config);
+        assert_eq!(
+            actual.text,
+            canonical(packages, normalized),
+            "Authoring {source}"
+        );
+        assert_reparseable(packages, &actual.text);
+        let second = run_configured(&actual.text, packages, Profile::Authoring, &config);
+        assert_eq!(second.text, actual.text, "Authoring idempotence {source}");
+    }
+}
+
+#[test]
+fn math_font_flows_one_way_through_infix_operands() {
+    assert_lowered_and_normalized(
+        BOUNDARY_PACKAGES,
+        &[
+            (
+                r"{\rm a \over b}",
+                r"{\mathrm{a} \over \mathrm{b}}",
+                r"\frac{\mathrm{a}}{\mathrm{b}}",
+            ),
+            (
+                r"x+\rm a \over b",
+                r"x + \mathrm{a} \over \mathrm{b}",
+                r"\frac{x + \mathrm{a}}{\mathrm{b}}",
+            ),
+            (
+                r"\left(\rm a \over b,\right)",
+                r"\left(\mathrm{a} \over \mathrm{b,}\right)",
+                r"\left(\frac{\mathrm{a}}{\mathrm{b,}}\right)",
+            ),
+            (
+                r"{\rm \over b}",
+                r"{\over \mathrm{b}}",
+                r"\frac{}{\mathrm{b}}",
+            ),
+            // Fonts inside a brace group of the left operand stay there.
+            (
+                r"{\rm a}\over b",
+                r"\mathrm{a} \over b",
+                r"\frac{\mathrm{a}}{b}",
+            ),
+            (
+                r"{\rm a \over {\Large b} c}",
+                r"{\mathrm{a} \over \mathrm{{\Large b} c}}",
+                r"\frac{\mathrm{a}}{\mathrm{{\Large b} c}}",
+            ),
+            (
+                r"{\rm a \over = \bf c}",
+                r"{\mathrm{a} \over \mathrm{=} \mathbf{c}}",
+                r"\frac{\mathrm{a}}{\mathrm{=} \mathbf{c}}",
+            ),
+            (
+                r"{x \rm = a \over b}",
+                r"{x \mathrm{= a} \over \mathrm{b}}",
+                r"\frac{x \mathrm{= a}}{\mathrm{b}}",
+            ),
+            (
+                r"{x\rm = \over \mathrm{b}}",
+                r"{x \mathrm{=} \over \mathrm{b}}",
+                r"\frac{x \mathrm{=}}{\mathrm{b}}",
+            ),
+            (
+                r"\mathbf{a \rm \over \bf b}",
+                r"\mathbf{a \over b}",
+                r"\mathbf{\frac{a}{b}}",
+            ),
+            // Style and size do not flow into the operands, which change style
+            // implicitly.
+            (
+                r"{a \over \displaystyle b}",
+                r"{a \over \displaystyle b}",
+                r"\frac{a}{\displaystyle b}",
+            ),
+            (
+                r"\displaystyle x+{\displaystyle a \over b}",
+                r"\displaystyle x+{\displaystyle a \over b}",
+                r"\displaystyle x+\frac{\displaystyle a}{b}",
+            ),
+            (
+                r"{\Large a \over b}",
+                r"{\Large a \over b}",
+                r"\frac{\Large a}{b}",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn segment_boundaries_end_infix_and_declarative_scopes() {
+    assert_lowered_and_normalized(
+        BOUNDARY_PACKAGES,
+        &[
+            (
+                r"\begin{matrix}\rm a \over b & c\end{matrix}",
+                r"\begin{matrix}{\mathrm{a} \over \mathrm{b}} & c\end{matrix}",
+                r"\begin{matrix}\frac{\mathrm{a}}{\mathrm{b}} & c\end{matrix}",
+            ),
+            (
+                r"\left(\rm a \over b \middle| c\right)",
+                r"\left({\mathrm{a} \over \mathrm{b}} \middle| c\right)",
+                r"\left(\frac{\mathrm{a}}{\mathrm{b}} \middle| c\right)",
+            ),
+            (
+                r"\left(\bf a\middle|b\right)",
+                r"\left(\mathbf{a}\middle|b\right)",
+                r"\left(\mathbf{a}\middle|b\right)",
+            ),
+            // A single-child argument folds to the delimited group, which is
+            // still classified as delimited rather than a command argument.
+            (
+                r"\sqrt{\left(\bf a\middle\|b\right)}",
+                r"\sqrt{\left(\mathbf{a}\middle\|b\right)}",
+                r"\sqrt{\left(\mathbf{a}\middle\|b\right)}",
+            ),
+            (
+                r"\substack{\rm a \over b \\ c}",
+                r"\substack{{\mathrm{a} \over \mathrm{b}} \\ c}",
+                r"\substack{\frac{\mathrm{a}}{\mathrm{b}} \\ c}",
+            ),
+            (
+                r"\frac{\rm a \over b \\ c}{d}",
+                r"\frac{{\mathrm{a} \over \mathrm{b}} \\ c}{d}",
+                r"\frac{\frac{\mathrm{a}}{\mathrm{b}} \\ c}{d}",
+            ),
+            (
+                r"\begin{array}{cc}\rm a & b \cr c & d\end{array}",
+                r"\begin{array}{cc}\mathrm{a} & b \cr c & d\end{array}",
+                r"\begin{array}{cc}\mathrm{a} & b \cr c & d\end{array}",
+            ),
+            (
+                r"\begin{array}{c}\hline \rm a \\ \hline \bf b \\ c\end{array}",
+                r"\begin{array}{c}\hline \mathrm{a} \\ \hline \mathbf{b} \\ c\end{array}",
+                r"\begin{array}{c}\hline \mathrm{a} \\ \hline \mathbf{b} \\ c\end{array}",
+            ),
+            // A rule inside a row is ordinary content.
+            (
+                r"\begin{array}{c}\rm a \hdashline b\end{array}",
+                r"\begin{array}{c}\mathrm{a \hdashline b}\end{array}",
+                r"\begin{array}{c}\mathrm{a \hdashline b}\end{array}",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn uncertain_boundaries_keep_crossing_declaratives() {
+    assert_lowered_and_normalized(
+        BOUNDARY_PACKAGES,
+        &[
+            (
+                r"\frac{\rm a \\ b}{c}",
+                r"\frac{\rm a \\ b}{c}",
+                r"\frac{\rm a \\ b}{c}",
+            ),
+            (
+                r"\frac{\rm a \\ \hline b}{c}",
+                r"\frac{\rm a \\ \hline b}{c}",
+                r"\frac{\rm a \\ \hline b}{c}",
+            ),
+            (
+                r"\substack{{\rm a} \\ b}",
+                r"\substack{\mathrm{a} \\ b}",
+                r"\substack{\mathrm{a} \\ b}",
+            ),
+            (
+                r"\frac{a \\ \rm b}{c}",
+                r"\frac{a \\ \mathrm{b}}{c}",
+                r"\frac{a \\ \mathrm{b}}{c}",
+            ),
+            // After the first uncertain boundary of a kept list, nested content
+            // has an unknown baseline, so its wrappers stay.
+            (
+                r"\substack{\rm a \\ {\mathrm{b}}}",
+                r"\substack{\rm a \\ {\mathrm{b}}}",
+                r"\substack{\rm a \\ {\mathrm{b}}}",
+            ),
+            (
+                r"\substack{\rm a \\ \mathrm{b} \over c}",
+                r"\substack{\rm a \\ {\mathrm{b} \over c}}",
+                r"\substack{\rm a \\ \frac{\mathrm{b}}{c}}",
+            ),
+            (
+                r"\substack{\rm a \\ b \over c}",
+                r"\substack{\rm a \\ {b \over c}}",
+                r"\substack{\rm a \\ \frac{b}{c}}",
+            ),
+            // TeX keeps a scope across an alignment `\newline`; MathJax ends it.
+            (
+                r"\frac{\rm a \newline b}{c}",
+                r"\frac{\rm a \newline b}{c}",
+                r"\frac{\rm a \\ b}{c}",
+            ),
+            // A right operand that keeps its source form restates the font from
+            // the left operand, which a fraction split would otherwise drop.
+            (
+                r"\begin{matrix}\rm a \over b \newline c\end{matrix}",
+                r"\begin{matrix}\mathrm{a} \over \rm b \newline c\end{matrix}",
+                r"\begin{matrix}\frac{\mathrm{a}}{\rm b \\ c}\end{matrix}",
+            ),
+        ],
+    );
+    assert_eq!(
+        lower_only(
+            BOUNDARY_PACKAGES,
+            r"\begin{matrix}\rm a \newline b\end{matrix}"
+        ),
+        canonical(
+            BOUNDARY_PACKAGES,
+            r"\begin{matrix}\rm a \newline b\end{matrix}"
+        )
+    );
+}
+
+#[test]
+fn braket_delimiters_are_never_moved_across_wrappers() {
+    assert_lowered_and_normalized(
+        BOUNDARY_PACKAGES,
+        &[
+            (
+                r"\Braket{\rm a|b}",
+                r"\Braket{\rm a|b}",
+                r"\Braket{\rm a|b}",
+            ),
+            (r"\Set{\rm a|b}", r"\Set{\rm a|b}", r"\Set{\rm a|b}"),
+            (r"\set{\rm a|b}", r"\set{\rm a|b}", r"\set{\rm a|b}"),
+            (
+                r"\Braket{\rm a\|b}",
+                r"\Braket{\rm a\|b}",
+                r"\Braket{\rm a\|b}",
+            ),
+            // Only `\Braket` makes `\|` active, and lowercase `\braket` makes
+            // neither delimiter active.
+            (
+                r"\Set{\rm a\|b}",
+                r"\Set{\mathrm{a\|b}}",
+                r"\Set{\mathrm{a\|b}}",
+            ),
+            (
+                r"\braket{\rm a|b}",
+                r"\braket{\mathrm{a|b}}",
+                r"\braket{\mathrm{a|b}}",
+            ),
+            (
+                r"\Braket{\rm\mathrm{a|b}}",
+                r"\Braket{\mathrm{a|b}}",
+                r"\Braket{\mathrm{a|b}}",
+            ),
+            (
+                r"\Braket{{\rm a}|b}",
+                r"\Braket{\mathrm{a}|b}",
+                r"\Braket{\mathrm{a}|b}",
+            ),
+            (
+                r"\Braket{\rm a \over b|c}",
+                r"\Braket{\mathrm{a} \over \rm b|c}",
+                r"\Braket{\frac{\mathrm{a}}{\rm b|c}}",
+            ),
+            (
+                r"\Braket{\rm a \over b\|c}",
+                r"\Braket{\mathrm{a} \over \rm b\|c}",
+                r"\Braket{\frac{\mathrm{a}}{\rm b\|c}}",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn script_bases_never_become_bare_scripted_nodes() {
+    for (source, expected) in [
+        (r"\mathbf{\mathbf{x_0}^{s}}", r"\mathbf{{x_0}^{s}}"),
+        (r"\mathbf{\mathbf{x^2}^{3}}", r"\mathbf{{x^2}^{3}}"),
+        (r"\mathbf{\mathbf{x'}^{2}}", r"\mathbf{{x'}^{2}}"),
+    ] {
+        let expected = canonical(BOUNDARY_PACKAGES, expected);
+        assert_eq!(lower_only(BOUNDARY_PACKAGES, source), expected, "{source}");
+        for_each_profile(source, BOUNDARY_PACKAGES, &expected, |_, _| {});
+    }
+}
+
+#[test]
+fn source_units_flatten_in_one_pass() {
+    assert_lowered_and_normalized(
+        BOUNDARY_PACKAGES,
+        &[
+            (
+                r"{\rm x\Large d}",
+                r"\mathrm{x \Large d}",
+                r"\mathrm{x \Large d}",
+            ),
+            (
+                r"x{\rm\Large a}y",
+                r"x \mathrm{\Large a} y",
+                r"x \mathrm{\Large a} y",
+            ),
+            (
+                r"\mathbf{{\bf\Large b}\mathit{c}}",
+                r"\mathbf{\Large b} \mathit{c}",
+                r"\mathbf{\Large b} \mathit{c}",
+            ),
+            (
+                r"\mathrm{x\mathbf{\mathrm{a}}y}",
+                r"\mathrm{x a y}",
+                r"\mathrm{x a y}",
+            ),
+            (
+                r"{{\displaystyle x}}",
+                r"{{\displaystyle x}}",
+                r"{{\displaystyle x}}",
+            ),
+            (
+                r"\mathbf{\mathbf{\Large a}}\mathbf{b}",
+                r"\mathbf{{\Large a} b}",
+                r"\mathbf{{\Large a} b}",
+            ),
+            (
+                r"\mathbf{x \rm a \Large b \bf c}",
+                r"\mathbf{x} \mathrm{a \Large b} \mathbf{\Large c}",
+                r"\mathbf{x} \mathrm{a \Large b} \mathbf{\Large c}",
+            ),
+            (
+                r"\mathrm{x\mathrm{\Large a}}\mathrm{y}",
+                r"\mathrm{x {\Large a} y}",
+                r"\mathrm{x {\Large a} y}",
+            ),
+            (
+                r"\mathrm{x\mathbf{\mathrm{=}}y}",
+                r"\mathrm{x = y}",
+                r"\mathrm{x = y}",
+            ),
+            (
+                r"\mathrm{x^{\mathbf{\mathrm{a}\mathit{b}}}}",
+                r"\mathrm{x^{a\mathit{b}}}",
+                r"\mathrm{x^{a\mathit{b}}}",
+            ),
+        ],
+    );
+    assert_eq!(
+        lower_only(BOUNDARY_PACKAGES, r"\bf{\mathit x}"),
+        canonical(BOUNDARY_PACKAGES, r"{\mathit{x}}")
+    );
+    let config = Profile::Corpus.default_transform_config();
+    let corpus = run_configured(
+        r"\bf{\mathit x}",
+        BOUNDARY_PACKAGES,
+        Profile::Corpus,
+        &config,
+    );
+    assert_eq!(corpus.text, canonical(BOUNDARY_PACKAGES, r"\mathit{x}"));
+}
+
+#[test]
+fn physics_matrix_arguments_classify_their_separators() {
+    let packages = &["base", "ams", "physics"];
+    for (source, expected) in [
+        (r"\mqty(\rm a & b)", r"\mqty(\mathrm{a} & b)"),
+        (r"\mqty(\rm a \\ b)", r"\mqty(\rm a \\ b)"),
+    ] {
+        assert_eq!(
+            lower_only(packages, source),
+            canonical(packages, expected),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn covered_declaratives_and_groups_stay_when_removal_would_be_captured() {
+    let packages = &["base", "ams", "physics"];
+    for (source, expected) in [
+        (r"\Im\bf{\mathit x}", r"\Im\bf{\mathit{x}}"),
+        (r"\cos{(\rm dec)}", r"\cos{(\mathrm{dec)}}"),
+        (r"\sin{[2]\bf x}", r"\sin{[2]\mathbf{x}}"),
+        (
+            r"\begin{aligned}{[a]\bf x}\end{aligned}",
+            r"\begin{aligned}{[a]\mathbf{x}}\end{aligned}",
+        ),
+    ] {
+        assert_eq!(
+            lower_only(packages, source),
+            canonical(packages, expected),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn trailing_units_stay_local_in_arguments_that_are_not_groups() {
+    let packages = BOUNDARY_PACKAGES;
+    let source = r"(\ensuremath{{\textstyle\int}}\partial f)";
+    for_each_profile(
+        source,
+        packages,
+        &canonical(packages, r"({\textstyle \int} \partial f)"),
+        |_, _| {},
+    );
+    assert_eq!(
+        lower_only(packages, source),
+        canonical(packages, r"(\ensuremath{{\textstyle \int}} \partial f)")
+    );
+    // Arguments of the verified whitelist are groups, so the unit is spliced.
+    assert_eq!(
+        lower_only(packages, r"\sqrt{{\Large a}}b"),
+        canonical(packages, r"\sqrt{\Large a}b")
+    );
 }

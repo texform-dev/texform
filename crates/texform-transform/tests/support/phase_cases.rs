@@ -14,6 +14,11 @@ pub fn combinations() -> Vec<String> {
         r"\mathrm{x}",
         r"\mathrel{=}",
         r"\frac{x}{y}",
+        r"\rm a \over b",
+        r"\rm a \\ b",
+        r"\mathbf{x_0}^{s}",
+        r"\left(\bf a \middle| b\right)",
+        r"\Braket{\rm a|b}",
         "",
     ]
     .into_iter()

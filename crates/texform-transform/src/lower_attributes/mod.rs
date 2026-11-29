@@ -18,14 +18,30 @@
 //! inherit attributes identically in both MathJax 4 and XeTeX are whitelisted
 //! to propagate `math_font` (math mode) or text attributes (text mode); all
 //! other commands reset the child mode's attributes so inner wrappers are never
-//! dropped as redundant. FlattenGroups' declarative-scope guard keeps the
-//! groups retained here; a later pass normalizes inside them and does not add
-//! another wrapper.
+//! dropped as redundant. Infix operands inherit only the math font, and the
+//! font declared at the end of the left operand carries into the right one
+//! (`{\rm a \over b}` sets `b` upright too). FlattenGroups' declarative-scope
+//! guard keeps the groups retained here.
 //!
-//! In a math argument or environment body, `&`, `\\`, `\newline`, and `\cr`
-//! end a declarative scope, because TeX typesets each alignment cell as its own
-//! group: `\rm a & b` affects only `a`. Separators inside a nested brace group
-//! and at the top level keep the running state.
+//! Each math list is classified from its local shape: the root, brace groups,
+//! and inline math are plain lists, `\left...\right` content is delimited, and
+//! an implicit group is an environment body or a command argument by its slot.
+//! `&` and `\cr` end a declarative scope in every list, `\\` and row-start
+//! `\hline` / `\hdashline` in an environment body, and `\middle` in a
+//! delimited list: `\rm a & b` affects only `a`. Other separators are
+//! uncertain: `\\` and row-start rules in a command argument, which may or may
+//! not be an alignment, `\newline` in an environment body or command argument,
+//! and the active `|` (and `\|` for `\Braket`) inside a `braket` package
+//! `\Braket`, `\Set`, or `\set` argument. A list whose declarative scope
+//! crosses an uncertain boundary keeps its source form, and nothing is moved
+//! into or out of a wrapper across one.
+//!
+//! Prefix wrappers and brace groups holding a declarative are kept as source
+//! units during collection. The emitter decides outside-in whether to splice
+//! each unit into its list: a unit stays local when its declarative-only values
+//! would otherwise leak onto following content. Output is emitted in a fixed
+//! axis order from the resulting attributes, so one invocation reaches its own
+//! fixed point.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -37,7 +53,6 @@ use crate::ast::{Argument, ArgumentValue, Ast, ContentMode, GroupKind, Node, Nod
 use crate::parse::ParseContext;
 use crate::report::ReportRecorder;
 use crate::rewrite::helpers::mandatory_content_slot;
-use texform_knowledge::builtin::base;
 
 mod generated {
     include!(concat!(env!("OUT_DIR"), "/lower_attributes_generated.rs"));
@@ -52,7 +67,9 @@ use generated::{CommandRef, DeclarativeEntry, ModeTarget, PrefixEntry};
 /// Statistics accumulated across every LowerAttributes invocation in one
 /// transform run.
 ///
-/// Counters aggregate all invocations across the scheduling rounds.
+/// Counters aggregate all invocations across the scheduling rounds. Every
+/// rebuilt source wrapper or declarative counts as consumed and its canonical
+/// form as emitted, so an unchanged `\mathbf{x}` counts once in each.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LowerAttributesReport {
     /// Per-attribute counters for consumed inputs and emitted canonical forms.
@@ -102,6 +119,17 @@ pub enum Attr {
     TextShape,
     /// Text-mode size (e.g. `\large` in text mode).
     TextSize,
+}
+
+impl Attr {
+    const fn mode(self) -> ContentMode {
+        match self {
+            Attr::MathFont | Attr::MathSize | Attr::MathStyle => ContentMode::Math,
+            Attr::TextFamily | Attr::TextSeries | Attr::TextShape | Attr::TextSize => {
+                ContentMode::Text
+            }
+        }
+    }
 }
 
 /// Canonical value carried by an attribute slot.
@@ -248,18 +276,6 @@ struct AttributeState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Pair {
-    state: AttributeState,
-    node: NodeId,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct CollectResult {
-    pairs: Vec<Pair>,
-    final_state: AttributeState,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AxisList {
     axes: [Attr; 4],
     len: usize,
@@ -278,6 +294,7 @@ impl AxisList {
         self.len += 1;
     }
 
+    #[cfg(test)]
     fn as_slice(&self) -> &[Attr] {
         &self.axes[..self.len]
     }
@@ -311,14 +328,6 @@ impl AttributeState {
         true
     }
 
-    fn merge_from(&mut self, other: Self, mode: ContentMode) {
-        for &attr in Self::axis_order(mode) {
-            if let Some(value) = other.get(attr) {
-                *self.slot_mut(attr) = Some(value);
-            }
-        }
-    }
-
     fn diff_axes(self, inherited: Self, mode: ContentMode) -> AxisList {
         let mut list = AxisList::new();
         for &attr in Self::axis_order(mode) {
@@ -327,6 +336,18 @@ impl AttributeState {
             }
         }
         list
+    }
+
+    /// The values on `attrs` that `self` sets and `established` lacks.
+    fn missing_from<'a>(
+        self,
+        established: Self,
+        attrs: impl IntoIterator<Item = &'a Attr>,
+    ) -> impl Iterator<Item = AttributeSet> {
+        attrs.into_iter().filter_map(move |&attr| {
+            let value = self.get(attr)?;
+            (established.get(attr) != Some(value)).then_some(AttributeSet::new(attr, value))
+        })
     }
 
     fn with_mode_reset(mut self, mode: ContentMode) -> Self {
@@ -394,12 +415,40 @@ pub fn run(
     _config: &LowerAttributesConfig,
     recorder: &mut ReportRecorder,
 ) -> bool {
+    let (mut changed, mut unsettled) = run_once(ast, parse_ctx, recorder);
+    // Rare placements of enclosed units settle on a repeated pass. Only the
+    // first pass reports: the repeats restate attributes it already lowered.
+    let mut scratch = ReportRecorder::disabled();
+    for _ in 0..MAX_SETTLE_PASSES {
+        if !unsettled {
+            break;
+        }
+        let before = ast.to_syntax_root();
+        let again;
+        (again, unsettled) = run_once(ast, parse_ctx, &mut scratch);
+        if !again || ast.to_syntax_root() == before {
+            break;
+        }
+        changed = true;
+    }
+    changed
+}
+
+const MAX_SETTLE_PASSES: usize = 4;
+
+/// One lowering pass; returns whether it changed the tree and whether it left
+/// it unsettled.
+fn run_once(
+    ast: &mut Ast,
+    parse_ctx: &ParseContext,
+    recorder: &mut ReportRecorder,
+) -> (bool, bool) {
     let tables = lookup_tables();
     let root = ast.root();
     let root_mode = ast.node(root).content_mode().unwrap_or(ContentMode::Math);
     let mut relevant = FxHashSet::default();
     if !mark_relevant_subtrees(ast, root, root_mode, tables, &mut relevant) {
-        return false;
+        return (false, false);
     }
     let mut pass = Pass {
         relevant: Some(relevant),
@@ -407,9 +456,11 @@ pub fn run(
         recorder,
         edges_buf: Vec::new(),
         changed: false,
+        unsettled: false,
     };
-    canonicalize_subtree(ast, root, AttributeState::default(), root_mode, &mut pass);
-    pass.changed
+    let state = AttributeState::default();
+    visit_node(ast, root, state, root_mode, ListCx::ROOT, &mut pass);
+    (pass.changed, pass.unsettled)
 }
 
 struct Pass<'a> {
@@ -419,6 +470,9 @@ struct Pass<'a> {
     recorder: &'a mut ReportRecorder,
     edges_buf: Vec<(NodeId, Slot)>,
     changed: bool,
+    /// The pass emitted a shape that the next pass may still normalize (see
+    /// [`run_misplaced`]), so `run` repeats it.
+    unsettled: bool,
 }
 
 impl Pass<'_> {
@@ -472,11 +526,12 @@ fn content_slot_mode(ast: &Ast, parent: NodeId, slot: Slot) -> Option<ContentMod
             .as_ref()
             .and_then(|arg| arg.value.content())
             .map(|(_, mode)| mode),
-        Slot::ScriptBase | Slot::ScriptSub | Slot::ScriptSup | Slot::EnvBody => {
-            Some(ContentMode::Math)
-        }
-        // `InfixLeft` / `InfixRight` are skipped by `canonicalize_content_slots`.
-        Slot::InfixLeft | Slot::InfixRight => None,
+        Slot::ScriptBase
+        | Slot::ScriptSub
+        | Slot::ScriptSup
+        | Slot::EnvBody
+        | Slot::InfixLeft
+        | Slot::InfixRight => Some(ContentMode::Math),
     }
 }
 
@@ -505,36 +560,279 @@ fn mark_relevant_subtrees(
 /// level in `mode`. Nodes for which this is `false` only need subtree recursion.
 fn is_direct_attribute_node(ast: &Ast, node: NodeId, mode: ContentMode) -> bool {
     lookup_declarative_at(ast, node, mode).is_some()
-        || (lookup_prefix_at(ast, node, mode).is_some()
-            && mandatory_content_child(ast, node).is_some())
+        || is_same_mode_prefix(ast, node, mode)
         || lookup_prefix_for_content_mode(ast, node, mode).is_some()
         || (mode == ContentMode::Math && has_boundary_whitespace(ast, node))
         || (is_brace_group(ast, node) && has_direct_declarative_marker(ast, node, mode))
 }
 
 // ---------------------------------------------------------------------------
+// List context
+// ---------------------------------------------------------------------------
+
+/// Position of a math list, classified from the local AST shape: node kind
+/// first, then the slot of an implicit group. It decides which direct children
+/// end a declarative scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListKind {
+    /// Root, brace groups, inline math, and scripts: only `&` and `\cr` end a
+    /// scope.
+    Plain,
+    /// `\left...\right` content: `\middle` also ends a scope.
+    Delimited,
+    /// Environment body, an alignment: `\\` and row-start rules also end a
+    /// scope, and `\newline` may or may not (TeX and MathJax disagree).
+    EnvBody,
+    /// Implicit command content argument, which may or may not be an
+    /// alignment: `\\`, row-start rules, and `\newline` are uncertain.
+    CommandArg,
+}
+
+/// Braket delimiters that are active at any depth inside a braket-package
+/// `\Braket`, `\Set`, or `\set` argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum BraketBars {
+    None,
+    /// `|` is active (`\Set`, `\set`).
+    Bar,
+    /// `|` and `\|` are active (`\Braket`).
+    BarAndDouble,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ListCx {
+    kind: ListKind,
+    bars: BraketBars,
+    /// Whether the list starts an alignment row. Infix operands never do: the
+    /// parser keeps a row-start rule in the enclosing list.
+    row_start: bool,
+}
+
+impl ListCx {
+    const ROOT: Self = Self {
+        kind: ListKind::Plain,
+        bars: BraketBars::None,
+        row_start: true,
+    };
+
+    const fn with_kind(self, kind: ListKind) -> Self {
+        Self {
+            kind,
+            bars: self.bars,
+            row_start: true,
+        }
+    }
+}
+
+/// What surrounds a slot or container list, beyond its [`ListCx`].
+#[derive(Clone, Copy, Debug, Default)]
+struct ListEdges {
+    /// The environment whose body is the list, which may read its first nodes.
+    env: Option<NodeId>,
+    /// For a right infix operand, the font set at the end of the left
+    /// operand, which acts as a declarative opening the list.
+    lead: Option<AttrValue>,
+    /// More content follows the list in its TeX group, so a declarative
+    /// spliced to its end would reach that content.
+    content_follows: bool,
+}
+
+impl ListEdges {
+    /// The state at the start of a list whose baseline is `base`.
+    fn start(self, base: AttributeState) -> AttributeState {
+        AttributeState {
+            math_font: self.lead.or(base.math_font),
+            ..base
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Boundary {
+    /// Ends the segment and restores the list baseline.
+    Hard,
+    /// May or may not end a scope, depending on the renderer or the enclosing
+    /// command. No declarative scope is lowered across it, and no wrapper
+    /// spans it.
+    Uncertain,
+}
+
+fn list_kind(ast: &Ast, node: NodeId, slot: Option<Slot>, outer: ListKind) -> ListKind {
+    match ast.node(node) {
+        Node::Group {
+            kind: GroupKind::Delimited { .. },
+            ..
+        } => ListKind::Delimited,
+        Node::Group {
+            kind: GroupKind::Implicit,
+            ..
+        } => match slot {
+            Some(Slot::EnvBody) => ListKind::EnvBody,
+            Some(Slot::Argument(_)) => ListKind::CommandArg,
+            Some(Slot::InfixLeft | Slot::InfixRight) => outer,
+            _ => ListKind::Plain,
+        },
+        _ => ListKind::Plain,
+    }
+}
+
+/// Classify every direct child of a list. Only math lists have boundaries.
+fn classify_list(
+    ast: &Ast,
+    nodes: &[NodeId],
+    mode: ContentMode,
+    cx: ListCx,
+) -> Vec<Option<Boundary>> {
+    if mode != ContentMode::Math {
+        return vec![None; nodes.len()];
+    }
+    let mut row_start = cx.row_start;
+    nodes
+        .iter()
+        .map(|&node| {
+            let (boundary, starts_row) = classify_node(ast, node, cx.kind, cx.bars, row_start);
+            if boundary.is_some() {
+                row_start = starts_row;
+            } else if !is_plain_whitespace_node(ast, node) {
+                row_start = false;
+            }
+            boundary
+        })
+        .collect()
+}
+
+/// The boundary class of `node` in a `kind` list, and whether a rule right
+/// after it starts a row.
+fn classify_node(
+    ast: &Ast,
+    node: NodeId,
+    kind: ListKind,
+    bars: BraketBars,
+    row_start: bool,
+) -> (Option<Boundary>, bool) {
+    let row_break = match kind {
+        ListKind::EnvBody => Some(Boundary::Hard),
+        ListKind::CommandArg => Some(Boundary::Uncertain),
+        ListKind::Plain | ListKind::Delimited => None,
+    };
+    match ast.node(node) {
+        Node::AlignmentTab => (Some(Boundary::Hard), false),
+        Node::Char('|') if bars != BraketBars::None => (Some(Boundary::Uncertain), false),
+        Node::Command {
+            name, known: true, ..
+        } => match name.as_str() {
+            "cr" => (Some(Boundary::Hard), true),
+            "\\" => (row_break, row_break.is_some()),
+            "hline" | "hdashline" if row_start => (row_break, row_break.is_some()),
+            "newline" if matches!(kind, ListKind::EnvBody | ListKind::CommandArg) => {
+                (Some(Boundary::Uncertain), false)
+            }
+            "middle" if kind == ListKind::Delimited => (Some(Boundary::Hard), false),
+            "|" if bars == BraketBars::BarAndDouble => (Some(Boundary::Uncertain), false),
+            _ => (None, false),
+        },
+        _ => (None, false),
+    }
+}
+
+/// Whether `node` could separate cells, rows, or segments in some list kind,
+/// or is an infix. A source unit holding one at its top level is never split.
+fn is_separator_like(ast: &Ast, node: NodeId) -> bool {
+    match ast.node(node) {
+        Node::AlignmentTab | Node::Infix { .. } => true,
+        Node::Command {
+            name, known: true, ..
+        } => matches!(
+            name.as_str(),
+            "cr" | "\\" | "newline" | "hline" | "hdashline" | "middle"
+        ),
+        _ => segment_infix(ast, node).is_some(),
+    }
+}
+
+fn subtree_has_bar(ast: &Ast, node: NodeId, bars: BraketBars) -> bool {
+    if bars == BraketBars::None {
+        return false;
+    }
+    ast.find(node, |found| match found {
+        Node::Char('|') => true,
+        Node::Command { name, .. } => bars == BraketBars::BarAndDouble && name == "|",
+        _ => false,
+    })
+    .is_some()
+}
+
+/// The `Infix` of an infix node or of a parser segment container (an implicit
+/// math group holding only an `Infix`).
+fn infix_of(ast: &Ast, node: NodeId) -> Option<NodeId> {
+    match ast.node(node) {
+        Node::Infix { .. } => Some(node),
+        _ => segment_infix(ast, node),
+    }
+}
+
+fn segment_infix(ast: &Ast, node: NodeId) -> Option<NodeId> {
+    match ast.node(node) {
+        Node::Group {
+            kind: GroupKind::Implicit,
+            mode: ContentMode::Math,
+            children,
+        } => match children.as_slice() {
+            [child] if matches!(ast.node(*child), Node::Infix { .. }) => Some(*child),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn braket_bars(ast: &Ast, node: NodeId, parse_ctx: &ParseContext) -> BraketBars {
+    let Node::Command {
+        name, known: true, ..
+    } = ast.node(node)
+    else {
+        return BraketBars::None;
+    };
+    let bars = match name.as_str() {
+        "Braket" => BraketBars::BarAndDouble,
+        "Set" | "set" => BraketBars::Bar,
+        _ => return BraketBars::None,
+    };
+    let from_braket = parse_ctx
+        .lookup_command(name, ContentMode::Math)
+        .is_some_and(|record| record.from_packages.contains(&"braket"));
+    if from_braket { bars } else { BraketBars::None }
+}
+
+// ---------------------------------------------------------------------------
 // Traversal
 // ---------------------------------------------------------------------------
 
-fn canonicalize_subtree(
+/// Normalize the subtree at `node`, a list child, under `state`. `cx` is the
+/// context of the list holding `node`.
+fn visit_node(
     ast: &mut Ast,
-    node_id: NodeId,
-    inherited: AttributeState,
+    node: NodeId,
+    state: AttributeState,
     mode: ContentMode,
-    recorder: &mut Pass<'_>,
+    cx: ListCx,
+    pass: &mut Pass<'_>,
 ) {
-    if !recorder.is_relevant(node_id) {
+    if !pass.is_relevant(node) {
         return;
     }
-    let container_mode = match ast.node(node_id) {
-        Node::Root { mode, .. } | Node::Group { mode, .. } => Some(*mode),
-        _ => None,
-    };
-
-    if let Some(container_mode) = container_mode {
-        process_container(ast, node_id, inherited, container_mode, recorder);
-    } else {
-        canonicalize_content_slots(ast, node_id, inherited, mode, recorder);
+    if let Some(infix) = infix_of(ast, node) {
+        // A segment container is transparent: its `Infix` belongs to the
+        // enclosing list.
+        process_infix(ast, infix, state, cx, pass);
+        return;
+    }
+    match ast.node(node) {
+        Node::Root { mode, .. } | Node::Group { mode, .. } => {
+            let mode = *mode;
+            let kind = list_kind(ast, node, None, cx.kind);
+            process_container(ast, node, state, mode, cx.with_kind(kind), pass);
+        }
+        _ => canonicalize_content_slots(ast, node, state, mode, cx.bars, pass),
     }
 }
 
@@ -543,97 +841,1391 @@ fn canonicalize_content_slots(
     parent: NodeId,
     inherited: AttributeState,
     parent_mode: ContentMode,
-    recorder: &mut Pass<'_>,
+    bars: BraketBars,
+    pass: &mut Pass<'_>,
 ) {
-    let base = recorder.edges_buf.len();
-    ast.push_edges(parent, &mut recorder.edges_buf);
-    let end = recorder.edges_buf.len();
+    let base = pass.edges_buf.len();
+    ast.push_edges(parent, &mut pass.edges_buf);
+    let end = pass.edges_buf.len();
+    let bars = bars.max(braket_bars(ast, parent, pass.parse_ctx));
     for i in base..end {
-        let (child, slot) = recorder.edges_buf[i];
+        let (child, slot) = pass.edges_buf[i];
+        if matches!(slot, Slot::InfixLeft | Slot::InfixRight) {
+            continue;
+        }
         let Some(child_mode) = content_slot_mode(ast, parent, slot) else {
             continue;
         };
-        if matches!(slot, Slot::EnvBody) {
-            if recorder.is_relevant(child) {
-                let child_inherited = inherited_for_content_slot(
-                    ast,
-                    parent,
-                    inherited,
-                    parent_mode,
-                    child_mode,
-                    slot,
-                );
-                canonicalize_subtree(ast, child, child_inherited, child_mode, recorder);
+        let child_inherited =
+            inherited_for_content_slot(ast, parent, inherited, parent_mode, child_mode, slot);
+        let kind = match slot {
+            Slot::Argument(_) => ListKind::CommandArg,
+            Slot::EnvBody => ListKind::EnvBody,
+            _ => ListKind::Plain,
+        };
+        let cx = ListCx {
+            kind,
+            bars,
+            row_start: true,
+        };
+        let edges = ListEdges {
+            env: matches!(slot, Slot::EnvBody).then_some(parent),
+            content_follows: !slot_is_scope(ast, parent, slot, parent_mode, child_mode),
+            ..ListEdges::default()
+        };
+        process_slot(ast, child, child_inherited, child_mode, cx, edges, pass);
+    }
+    pass.edges_buf.truncate(base);
+}
+
+/// Whether the content of `parent`'s `slot` is a TeX group of its own, so a
+/// declarative spliced to the end of it cannot reach content after `parent`.
+///
+/// Script and environment-body content, a mode switch (which boxes its
+/// content), a prefix wrapper's argument, and the arguments of the verified
+/// inheritance whitelist are groups. Any other command may expand its argument
+/// in place: in math mode `\ensuremath{...}` is `\@firstofone`, and Rewrite
+/// inlines it.
+fn slot_is_scope(
+    ast: &Ast,
+    parent: NodeId,
+    slot: Slot,
+    parent_mode: ContentMode,
+    child_mode: ContentMode,
+) -> bool {
+    if !matches!(slot, Slot::Argument(_)) {
+        return true;
+    }
+    if child_mode != parent_mode || lookup_prefix_at(ast, parent, child_mode).is_some() {
+        return true;
+    }
+    match ast.node(parent) {
+        Node::Command { name, args, .. } => match child_mode {
+            ContentMode::Math => command_inherits_math_font(name, args),
+            ContentMode::Text => command_inherits_text_attributes(name),
+        },
+        _ => false,
+    }
+}
+
+/// Normalize both operands of `infix`, which sits in a list with context `cx`
+/// and running state `state`.
+///
+/// Only the math font flows from the enclosing list into the operands, and
+/// from the left operand into the right one: `{\rm a \over b}` sets both `a`
+/// and `b` upright. Style and size reset in both operands, because the
+/// numerator and denominator change style implicitly.
+fn process_infix(
+    ast: &mut Ast,
+    infix: NodeId,
+    state: AttributeState,
+    cx: ListCx,
+    pass: &mut Pass<'_>,
+) {
+    // The infix's own content arguments, if any, are fail-closed.
+    canonicalize_content_slots(ast, infix, state, ContentMode::Math, cx.bars, pass);
+    let base = AttributeState {
+        math_font: state.math_font,
+        ..state.with_mode_reset(ContentMode::Math)
+    };
+    let operand_cx = ListCx {
+        row_start: false,
+        ..cx
+    };
+    let Node::Infix { left, .. } = ast.node(infix) else {
+        unreachable!("infix_of returns infix nodes");
+    };
+    let left = *left;
+    // The source font at the end of the left operand's own list carries into
+    // the right operand, whatever form the left operand takes after lowering.
+    let end_font = operand_end_font(ast, left, state.math_font);
+    let edges = ListEdges::default();
+    process_slot(ast, left, base, ContentMode::Math, operand_cx, edges, pass);
+    let Node::Infix { right, .. } = ast.node(infix) else {
+        unreachable!("infix_of returns infix nodes");
+    };
+    let right = *right;
+    let edges = ListEdges {
+        lead: end_font.filter(|_| end_font != state.math_font),
+        ..edges
+    };
+    process_slot(ast, right, base, ContentMode::Math, operand_cx, edges, pass);
+}
+
+/// The math font in effect after the top-level declaratives of an infix
+/// operand. Brace groups in the operand keep their declaratives local.
+fn operand_end_font(ast: &Ast, operand: NodeId, start: Option<AttrValue>) -> Option<AttrValue> {
+    let nodes: &[NodeId] = match ast.node(operand) {
+        Node::Group {
+            kind: GroupKind::Implicit,
+            children,
+            ..
+        } => children,
+        _ => std::slice::from_ref(&operand),
+    };
+    nodes.iter().fold(start, |font, &node| {
+        match lookup_declarative_at(ast, node, ContentMode::Math) {
+            Some(entry) if entry.set.attr == Attr::MathFont => Some(entry.set.value),
+            _ => font,
+        }
+    })
+}
+
+/// Normalize `child`, the content of a slot, under `base`.
+///
+/// An implicit group in an argument, environment body, or infix operand slot
+/// is the slot's own list; any other content is a one-node list. The content
+/// of a slot that is not a group of its own (see [`slot_is_scope`]) is
+/// followed by more content.
+fn process_slot(
+    ast: &mut Ast,
+    child: NodeId,
+    base: AttributeState,
+    mode: ContentMode,
+    cx: ListCx,
+    edges: ListEdges,
+    pass: &mut Pass<'_>,
+) {
+    let lead = edges.lead;
+    if lead.is_none() && !pass.is_relevant(child) {
+        return;
+    }
+    let slot = ast.slot(child).expect("slot content is attached");
+    // An explicit group that fills an argument slot directly prints as the
+    // slot's own braces, so it reparses as the slot's list.
+    let owner = (matches!(slot, Slot::EnvBody)
+        || match ast.node(child) {
+            Node::Group {
+                kind: GroupKind::Implicit,
+                ..
+            } => matches!(slot, Slot::Argument(_) | Slot::InfixLeft | Slot::InfixRight),
+            Node::Group {
+                kind: GroupKind::Explicit,
+                ..
+            } => matches!(slot, Slot::Argument(_)),
+            _ => false,
+        })
+    .then_some(child);
+    let nodes = match owner {
+        Some(group) => ast.children(group).to_vec(),
+        None => vec![child],
+    };
+    match plan_list(ast, &nodes, mode, cx, lead.is_some()) {
+        Plan::InPlace { fallback } => {
+            visit_in_place(ast, &nodes, edges.start(base), mode, cx, fallback, pass);
+            if fallback && let Some(font) = lead {
+                materialize_lead_font(ast, child, font, pass);
             }
-        } else {
-            canonicalize_content_slot(
-                ast,
-                parent,
-                child,
-                slot,
-                inherited,
-                parent_mode,
-                child_mode,
-                recorder,
-            );
+        }
+        Plan::Rebuild => {
+            let (current, detached) = match owner {
+                Some(group) => (group, ast.detach_children_range(group, 0..nodes.len())),
+                None => {
+                    let placeholder = empty_implicit_group(ast, mode);
+                    ast.replace_content_child(child, placeholder);
+                    (placeholder, nodes.clone())
+                }
+            };
+            let rebuilt = rebuild_list(ast, detached, base, mode, cx, edges, pass);
+            if rebuilt != nodes {
+                pass.mark_changed();
+            }
+            let replacement = match owner {
+                // A lone brace group stays inside the slot's own group: the
+                // serializer prints the slot braces only once, so dropping the
+                // slot group would also drop the inner scope.
+                Some(group)
+                    if matches!(slot, Slot::EnvBody)
+                        || rebuilt.len() != 1
+                        || is_brace_group(ast, rebuilt[0]) =>
+                {
+                    let removed = ast.replace_children(group, rebuilt);
+                    debug_assert!(removed.is_empty());
+                    return;
+                }
+                _ => slot_replacement(ast, rebuilt, slot, mode, pass),
+            };
+            if replacement != child {
+                pass.mark_changed();
+            }
+            ast.replace_content_child(current, replacement);
+            ast.remove_detached(current);
         }
     }
-    recorder.edges_buf.truncate(base);
+}
+
+/// The content of a slot that receives `nodes`.
+///
+/// A script base never holds a bare `Scripted` node or a sequence, so they are
+/// wrapped in an explicit group (`{x_0}^s`); FlattenGroups keeps that group.
+/// Other slots take a single node directly and an implicit group otherwise.
+fn slot_replacement(
+    ast: &mut Ast,
+    nodes: Vec<NodeId>,
+    slot: Slot,
+    mode: ContentMode,
+    pass: &mut Pass<'_>,
+) -> NodeId {
+    let explicit = matches!(slot, Slot::ScriptBase)
+        && (nodes.len() > 1
+            || nodes
+                .first()
+                .is_some_and(|&node| matches!(ast.node(node), Node::Scripted { .. })));
+    if !explicit && nodes.len() == 1 {
+        return nodes[0];
+    }
+    pass.mark_changed();
+    ast.new_node(Node::Group {
+        children: nodes,
+        kind: if explicit {
+            GroupKind::Explicit
+        } else {
+            GroupKind::Implicit
+        },
+        mode,
+    })
+}
+
+/// Restate `font` at the start of a right infix operand that kept its source
+/// form, so the declaration from the left operand still governs it when a
+/// later rewrite splits the infix (`{\rm a \over b \newline c}` keeps `\rm b`).
+fn materialize_lead_font(ast: &mut Ast, operand: NodeId, font: AttrValue, pass: &mut Pass<'_>) {
+    let set = AttributeSet::new(Attr::MathFont, font);
+    let Some(target) = lookup_target(Attr::MathFont, font, ContentMode::Math) else {
+        return;
+    };
+    // A fallback needs an uncertain boundary and content after it, so the
+    // operand is a group.
+    if !matches!(ast.node(operand), Node::Group { .. }) {
+        return;
+    }
+    let restated = ast.children(operand).first().is_some_and(|&first| {
+        lookup_declarative_at(ast, first, ContentMode::Math).is_some_and(|entry| entry.set == set)
+    });
+    if restated {
+        return;
+    }
+    let declarative = new_declarative_node(ast, target.declarative);
+    ast.insert_child(operand, 0, declarative);
+    pass.lower_attributes(|report| report.record_emitted_declarative(set));
+    pass.mark_changed();
+}
+
+fn process_container(
+    ast: &mut Ast,
+    container: NodeId,
+    base: AttributeState,
+    mode: ContentMode,
+    cx: ListCx,
+    pass: &mut Pass<'_>,
+) {
+    let children = ast.children(container).to_vec();
+    if children.is_empty() {
+        return;
+    }
+    match plan_list(ast, &children, mode, cx, false) {
+        Plan::InPlace { fallback } => {
+            visit_in_place(ast, &children, base, mode, cx, fallback, pass)
+        }
+        Plan::Rebuild => {
+            let detached = ast.detach_children_range(container, 0..children.len());
+            let edges = ListEdges {
+                // A brace group bounds its own content: a declarative spliced
+                // to its top level would make it a source unit on the next
+                // pass.
+                content_follows: is_brace_group(ast, container),
+                ..ListEdges::default()
+            };
+            let rebuilt = rebuild_list(ast, detached, base, mode, cx, edges, pass);
+            if rebuilt != children {
+                pass.mark_changed();
+            }
+            let removed = ast.replace_children(container, rebuilt);
+            debug_assert!(removed.is_empty());
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Plan {
+    /// Keep the list's own children; only normalize inside them. `fallback`
+    /// means a declarative scope crosses an uncertain boundary.
+    InPlace { fallback: bool },
+    /// Collect and re-emit the list.
+    Rebuild,
+}
+
+fn plan_list(ast: &Ast, nodes: &[NodeId], mode: ContentMode, cx: ListCx, lead: bool) -> Plan {
+    if crosses_uncertain_boundary(ast, nodes, mode, cx, lead) {
+        Plan::InPlace { fallback: true }
+    } else if lead
+        || nodes
+            .iter()
+            .any(|&node| is_direct_attribute_node(ast, node, mode))
+    {
+        Plan::Rebuild
+    } else {
+        Plan::InPlace { fallback: false }
+    }
+}
+
+/// Whether a declarative opened in a segment (or `lead`) is still open at an
+/// uncertain boundary that more content follows.
+fn crosses_uncertain_boundary(
+    ast: &Ast,
+    nodes: &[NodeId],
+    mode: ContentMode,
+    cx: ListCx,
+    lead: bool,
+) -> bool {
+    if mode != ContentMode::Math {
+        return false;
+    }
+    let classes = classify_list(ast, nodes, mode, cx);
+    let mut open = lead;
+    let mut crossed = false;
+    for (&node, class) in nodes.iter().zip(classes) {
+        match class {
+            Some(Boundary::Hard) => {
+                open = false;
+                crossed = false;
+            }
+            Some(Boundary::Uncertain) => crossed |= open,
+            None if lookup_declarative_at(ast, node, mode).is_some() => open = true,
+            None if crossed && !is_plain_whitespace_node(ast, node) => return true,
+            None => {}
+        }
+    }
+    false
+}
+
+/// Normalize inside each child of a list that keeps its own children.
+///
+/// In a fallback list the declaratives stay where they are. Children after
+/// the first uncertain boundary get an unknown baseline, since whether the
+/// earlier declaratives still apply there is unknown.
+fn visit_in_place(
+    ast: &mut Ast,
+    nodes: &[NodeId],
+    start: AttributeState,
+    mode: ContentMode,
+    cx: ListCx,
+    fallback: bool,
+    pass: &mut Pass<'_>,
+) {
+    let classes = classify_list(ast, nodes, mode, cx);
+    let mut state = start;
+    let mut isolated = false;
+    let mut after_unknown = false;
+    for (&node, class) in nodes.iter().zip(classes) {
+        match class {
+            Some(Boundary::Hard) => state = start,
+            Some(Boundary::Uncertain) => isolated |= fallback,
+            None => {}
+        }
+        if let Some(entry) = lookup_declarative_at(ast, node, mode) {
+            state.set(entry.set);
+        }
+        let mut child_state = state;
+        if isolated || (after_unknown && is_brace_group(ast, node)) {
+            child_state = child_state.with_mode_reset(mode);
+        }
+        after_unknown = next_after_unknown(ast, node, after_unknown);
+        visit_node(ast, node, child_state, mode, cx, pass);
+    }
+}
+
+/// Re-emit the detached `nodes` of a list, segment by segment.
+fn rebuild_list(
+    ast: &mut Ast,
+    nodes: Vec<NodeId>,
+    base: AttributeState,
+    mode: ContentMode,
+    cx: ListCx,
+    edges: ListEdges,
+    pass: &mut Pass<'_>,
+) -> Vec<NodeId> {
+    let classes = classify_list(ast, &nodes, mode, cx);
+    let mut out = Vec::with_capacity(nodes.len());
+    let mut segment_start = 0;
+    let mut state = edges.start(base);
+    let mut env = edges.env;
+    for index in 0..=nodes.len() {
+        let hard = classes.get(index) == Some(&Some(Boundary::Hard));
+        if index < nodes.len() && !hard {
+            continue;
+        }
+        let range = segment_start..index;
+        let next = nodes.get(index).copied();
+        let segment = &nodes[range.clone()];
+        let classes = Some(&classes[range]);
+        let (items, final_state) = collect(ast, segment, classes, state, mode, cx, env, pass);
+        record_trailing_empty_segment(&items, final_state, state, mode, pass);
+        let content_follows = edges.content_follows;
+        out.extend(emit_items(ast, items, base, mode, content_follows, pass));
+        out.extend(next);
+        segment_start = index + 1;
+        state = base;
+        env = None;
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Collection
+// ---------------------------------------------------------------------------
+
+/// A normalized node in a list, with the state of the list at that node.
+#[derive(Clone, Copy, Debug)]
+struct Leaf {
+    node: NodeId,
+    state: AttributeState,
+    /// Bits of the prefix axes that explicit attributes inside the node set for
+    /// every visible atom, so an outer wrapper on that axis has no effect.
+    covered: u8,
+    /// An uncertain boundary or math whitespace: emitted in place, never inside
+    /// a new wrapper.
+    barrier: bool,
+    /// A unit kept enclosed by [`flatten`], emitted against its own outer
+    /// state.
+    enclosed: bool,
+}
+
+impl Leaf {
+    const fn new(node: NodeId, state: AttributeState, covered: u8) -> Self {
+        Self {
+            node,
+            state,
+            covered,
+            barrier: false,
+            enclosed: false,
+        }
+    }
+}
+
+/// A source unit: a same-mode prefix wrapper or a brace group holding a
+/// declarative. Its body stays structured until the emitter decides whether
+/// to splice it into the enclosing list.
+#[derive(Debug)]
+struct Unit {
+    /// State of the enclosing list before the unit.
+    outer: AttributeState,
+    items: Vec<Item>,
+    /// Whether splicing the unit before more content would leak a value
+    /// without a prefix form (see [`Unit::new`]).
+    leaks: bool,
+}
+
+impl Unit {
+    /// A unit leaks when a value without a prefix form, exposed at its top
+    /// level once it is spliced before more content, differs from `outer`.
+    /// Spliced before more content, a nested unit is followed by more content
+    /// too: a leaking one stays enclosed and only exposes its own outer state,
+    /// as the next pass reads it.
+    fn new(outer: AttributeState, items: Vec<Item>, mode: ContentMode) -> Self {
+        let leaks = exposes_leak(&items, outer, mode);
+        Self {
+            outer,
+            items,
+            leaks,
+        }
+    }
+}
+
+fn state_leaks(state: AttributeState, reference: AttributeState, mode: ContentMode) -> bool {
+    AttributeState::axis_order(mode).iter().any(|&attr| {
+        let value = state.get(attr);
+        value != reference.get(attr)
+            && value.is_none_or(|value| attribute_needs_local_declarative(attr, value, mode))
+    })
+}
+
+fn exposes_leak(items: &[Item], reference: AttributeState, mode: ContentMode) -> bool {
+    items.iter().any(|item| match item {
+        Item::Leaf(leaf) => state_leaks(leaf.state, reference, mode),
+        Item::Unit(unit) if unit.leaks => state_leaks(unit.outer, reference, mode),
+        Item::Unit(unit) => exposes_leak(&unit.items, reference, mode),
+    })
+}
+
+fn is_empty_brace_group(ast: &Ast, node: NodeId) -> bool {
+    is_brace_group(ast, node) && ast.children(node).is_empty()
+}
+
+/// Whether `items` hold content that survives emission.
+fn has_content(items: &[Item]) -> bool {
+    items.iter().any(|item| match item {
+        Item::Leaf(_) => true,
+        Item::Unit(unit) => has_content(&unit.items),
+    })
+}
+
+#[derive(Debug)]
+enum Item {
+    Leaf(Leaf),
+    Unit(Unit),
+}
+
+impl Item {
+    fn state(&self) -> AttributeState {
+        match self {
+            Item::Leaf(leaf) => leaf.state,
+            Item::Unit(unit) => unit.outer,
+        }
+    }
+}
+
+fn for_each_leaf(items: &[Item], f: &mut impl FnMut(&Leaf) -> bool) -> bool {
+    items.iter().any(|item| match item {
+        Item::Leaf(leaf) => f(leaf),
+        Item::Unit(unit) => for_each_leaf(&unit.items, f),
+    })
+}
+
+fn last_leaf(items: &[Item]) -> Option<&Leaf> {
+    match items.last()? {
+        Item::Leaf(leaf) => Some(leaf),
+        Item::Unit(unit) => last_leaf(&unit.items),
+    }
+}
+
+/// Collect a detached segment starting from `start`. `classes` marks the
+/// uncertain boundaries of a list; unit bodies have none.
+#[allow(clippy::too_many_arguments)]
+fn collect(
+    ast: &mut Ast,
+    nodes: &[NodeId],
+    classes: Option<&[Option<Boundary>]>,
+    start: AttributeState,
+    mode: ContentMode,
+    cx: ListCx,
+    env: Option<NodeId>,
+    pass: &mut Pass<'_>,
+) -> (Vec<Item>, AttributeState) {
+    let mut items = Vec::with_capacity(nodes.len());
+    let mut state = start;
+    let mut after_unknown = false;
+    for (index, &node) in nodes.iter().enumerate() {
+        if classes.is_some_and(|classes| classes[index] == Some(Boundary::Uncertain)) {
+            items.push(Item::Leaf(Leaf {
+                barrier: true,
+                ..Leaf::new(node, state, 0)
+            }));
+            after_unknown = false;
+            continue;
+        }
+        if vanishes(ast, node, state, mode)
+            && removal_creates_hazard(
+                ast,
+                state,
+                mode,
+                last_leaf(&items),
+                &nodes[index + 1..],
+                env,
+                pass,
+            )
+        {
+            after_unknown = false;
+            items.push(Item::Leaf(Leaf::new(node, state, 0)));
+            continue;
+        }
+        // Brace groups immediately following an unknown command may be its
+        // unattached arguments; keep their braces and reset inherited
+        // attributes fail-closed inside them.
+        if after_unknown && is_brace_group(ast, node) {
+            visit_node(ast, node, state.with_mode_reset(mode), mode, cx, pass);
+            items.push(Item::Leaf(Leaf::new(node, state, 0)));
+            continue;
+        }
+        after_unknown = next_after_unknown(ast, node, after_unknown);
+        collect_node(ast, node, &mut state, mode, cx, env, pass, &mut items);
+    }
+    (items, state)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn canonicalize_content_slot(
+fn collect_node(
     ast: &mut Ast,
-    parent: NodeId,
-    child: NodeId,
-    slot: Slot,
-    inherited: AttributeState,
-    parent_mode: ContentMode,
-    child_mode: ContentMode,
-    recorder: &mut Pass<'_>,
+    node: NodeId,
+    state: &mut AttributeState,
+    mode: ContentMode,
+    cx: ListCx,
+    env: Option<NodeId>,
+    pass: &mut Pass<'_>,
+    items: &mut Vec<Item>,
 ) {
-    if !recorder.is_relevant(child) {
+    if !pass.is_relevant(node) {
+        items.push(Item::Leaf(Leaf::new(
+            node,
+            *state,
+            covered_axes(ast, node, mode),
+        )));
         return;
     }
-    let child_inherited =
-        inherited_for_content_slot(ast, parent, inherited, parent_mode, child_mode, slot);
-    if !is_direct_attribute_node(ast, child, child_mode) {
-        canonicalize_subtree(ast, child, child_inherited, child_mode, recorder);
+    if let Some(entry) = lookup_declarative_at(ast, node, mode) {
+        consume_declarative(ast, node, state, entry, pass);
         return;
     }
-    // A math argument such as the body of `\pmatrix` or `\substack` may be an
-    // alignment, so its own separators close declarative scopes.
-    let cells = matches!(slot, Slot::Argument(_))
-        && child_mode == ContentMode::Math
-        && is_brace_group(ast, child);
-
-    let placeholder = empty_implicit_group(ast, child_mode);
-    ast.replace_content_child(child, placeholder);
-
-    let collected = if cells {
-        let pairs = collect_brace_group(ast, child, child_inherited, child_mode, true, recorder);
-        CollectResult {
-            pairs,
-            final_state: child_inherited,
+    if let Some(entry) = lookup_prefix_at(ast, node, mode)
+        && mandatory_content_child(ast, node).is_some()
+    {
+        items.push(prefix_unit(ast, node, entry, *state, mode, cx, pass));
+        return;
+    }
+    if let Some(found) = lookup_prefix_for_content_mode(ast, node, mode) {
+        let entry = found.0;
+        if lower_cross_mode_prefix(ast, node, found, *state, mode, cx, pass) {
+            pass.mark_changed();
+            pass.lower_attributes(|report| {
+                report.record_consumed_prefix(entry.set);
+                report.record_redundant_prefix(entry.set);
+            });
+            ast.remove_detached(node);
+        } else {
+            items.push(Item::Leaf(Leaf::new(node, *state, 0)));
         }
-    } else {
-        collect_single_detached_node(ast, child, child_inherited, child_mode, recorder)
-    };
-    let rebuilt = segment_and_emit(
-        ast,
-        collected.pairs,
-        child_inherited,
-        child_mode,
-        cells,
-        recorder,
-    );
-    let replacement = single_content_replacement(ast, rebuilt, child_mode, recorder);
-    if replacement != child {
-        recorder.mark_changed();
+        return;
     }
-    ast.replace_content_child(placeholder, replacement);
-    ast.remove_detached(placeholder);
+    if is_brace_group(ast, node) && has_direct_declarative_marker(ast, node, mode) {
+        let last = last_leaf(items).map(|leaf| leaf.node);
+        let unit = group_unit(ast, node, *state, mode, cx, last, env, pass);
+        items.push(unit);
+        return;
+    }
+    visit_node(ast, node, *state, mode, cx, pass);
+    items.push(Item::Leaf(Leaf::new(
+        node,
+        *state,
+        covered_axes(ast, node, mode),
+    )));
 }
+
+/// Normalize the body of the cross-mode prefix `node`, which is opaque to its
+/// list: the body is read in its own mode from that mode's reset baseline.
+/// Returns whether the body ended up empty, so the prefix vanishes.
+fn lower_cross_mode_prefix(
+    ast: &mut Ast,
+    node: NodeId,
+    (entry, child_mode): (&'static PrefixEntry, ContentMode),
+    state: AttributeState,
+    mode: ContentMode,
+    cx: ListCx,
+    pass: &mut Pass<'_>,
+) -> bool {
+    let body = collapse_prefix_body(ast, node, pass);
+    let mut inner = inherited_for_child_mode(state, mode, child_mode);
+    inner.set(entry.set);
+    let body_cx = cx.with_kind(ListKind::CommandArg);
+    process_slot(
+        ast,
+        body,
+        inner,
+        child_mode,
+        body_cx,
+        ListEdges::default(),
+        pass,
+    );
+    let body = mandatory_content_child(ast, node).expect("prefix body is attached");
+    is_empty_body(ast, body)
+}
+
+fn consume_declarative(
+    ast: &mut Ast,
+    node: NodeId,
+    state: &mut AttributeState,
+    entry: &'static DeclarativeEntry,
+    pass: &mut Pass<'_>,
+) {
+    pass.mark_changed();
+    pass.lower_attributes(|report| report.record_consumed_declarative(entry.set));
+    if !state.set(entry.set) {
+        pass.lower_attributes(|report| report.record_redundant_declarative(entry.set));
+    }
+    ast.remove_detached(node);
+}
+
+/// A unit whose body would be unsafe to splice: it holds a separator or an
+/// infix at its top level, or an active braket delimiter at any depth. Such a
+/// unit keeps its wrapper or braces and is only normalized inside.
+fn is_frozen_unit(
+    ast: &Ast,
+    node: NodeId,
+    body: &[NodeId],
+    mode: ContentMode,
+    bars: BraketBars,
+) -> bool {
+    mode == ContentMode::Math
+        && (body.iter().any(|&child| is_separator_like(ast, child))
+            || subtree_has_bar(ast, node, bars))
+}
+
+/// Collapse the brace layers directly nested in a prefix argument, which the
+/// argument's own scope already encloses, and return the body.
+///
+/// A layer that [`group_structures_wrapper_body`] keeps stays. In particular,
+/// lifting a separator to the argument's top level would freeze the prefix,
+/// while the next pass would no longer see the separator once the layer is
+/// normalized into a nested wrapper.
+fn collapse_prefix_body(ast: &mut Ast, prefix: NodeId, pass: &mut Pass<'_>) -> NodeId {
+    let mut body =
+        mandatory_content_child(ast, prefix).expect("registered prefix should have a body");
+    while is_brace_group(ast, body) {
+        let [child] = ast.children(body) else {
+            break;
+        };
+        let child = *child;
+        if !is_brace_group(ast, child) || group_structures_wrapper_body(ast, child) {
+            break;
+        }
+        pass.mark_changed();
+        ast.detach_children_range(body, 0..1);
+        ast.replace_content_child(body, child);
+        ast.remove_detached(body);
+        body = child;
+    }
+    body
+}
+
+/// Whether the brace group `group`, as the whole body of a prefix wrapper,
+/// keeps its braces: its children hold a separator, or, beside other content,
+/// a same-mode prefix wrapper or a brace group holding a declarative.
+/// A separator lifted to the wrapper's top level would freeze the wrapper.
+/// The other children, read as the wrapper's own list, would split the
+/// wrapper or end up last in it and splice, so the group stays a unit of its
+/// own (`\rm{\mathsf x .}` becomes `\mathrm{{\mathsf{x} .}}`). A group whose
+/// own declaratives would then reach the end of the wrapper reads the same
+/// either way (`\mathbf{{\Large b}}` becomes `\mathbf{\Large b}`).
+fn group_structures_wrapper_body(ast: &Ast, group: NodeId) -> bool {
+    let Node::Group { mode, .. } = *ast.node(group) else {
+        return false;
+    };
+    let children = ast.children(group);
+    children.iter().any(|&child| {
+        is_separator_like(ast, child)
+            || (children.len() > 1
+                && (is_same_mode_prefix(ast, child, mode)
+                    || (is_brace_group(ast, child)
+                        && has_direct_declarative_marker(ast, child, mode))))
+    })
+}
+
+/// Turn the detached same-mode prefix `prefix`, read under `outer`, into a
+/// unit, or into a leaf when its body must stay in place.
+fn prefix_unit(
+    ast: &mut Ast,
+    prefix: NodeId,
+    entry: &'static PrefixEntry,
+    outer: AttributeState,
+    mode: ContentMode,
+    cx: ListCx,
+    pass: &mut Pass<'_>,
+) -> Item {
+    let mut inner = outer;
+    inner.set(entry.set);
+    let body = collapse_prefix_body(ast, prefix, pass);
+    let body_nodes = if is_brace_group(ast, body) {
+        ast.children(body).to_vec()
+    } else {
+        vec![body]
+    };
+    if is_frozen_unit(ast, body, &body_nodes, mode, cx.bars) {
+        let body_cx = cx.with_kind(ListKind::CommandArg);
+        process_slot(ast, body, inner, mode, body_cx, ListEdges::default(), pass);
+        return Item::Leaf(Leaf::new(prefix, outer, covered_axes(ast, prefix, mode)));
+    }
+
+    pass.mark_changed();
+    pass.lower_attributes(|report| report.record_consumed_prefix(entry.set));
+    let nodes = take_body(ast, prefix, body_nodes, mode);
+    let body_cx = cx.with_kind(ListKind::Plain);
+    let (items, final_state) = collect(ast, &nodes, None, inner, mode, body_cx, None, pass);
+    record_trailing_empty_segment(&items, final_state, inner, mode, pass);
+    let set = entry.set;
+    let carried = outer.get(set.attr) != Some(set.value)
+        && for_each_leaf(&items, &mut |leaf| {
+            leaf.state.get(set.attr) == Some(set.value)
+        });
+    if !carried {
+        pass.lower_attributes(|report| report.record_redundant_prefix(set));
+    }
+    Item::Unit(Unit::new(outer, items, mode))
+}
+
+/// Detach `exposed`, the nodes that the body of the detached wrapper
+/// `wrapper` exposes (the body's children, or the body itself), and remove
+/// the wrapper.
+fn take_body(
+    ast: &mut Ast,
+    wrapper: NodeId,
+    exposed: Vec<NodeId>,
+    mode: ContentMode,
+) -> Vec<NodeId> {
+    let body = mandatory_content_child(ast, wrapper).expect("wrapper body");
+    let placeholder = empty_implicit_group(ast, mode);
+    ast.replace_content_child(body, placeholder);
+    let nodes = if exposed == [body] {
+        exposed
+    } else {
+        let nodes = ast.detach_children_range(body, 0..exposed.len());
+        ast.remove_detached(body);
+        nodes
+    };
+    ast.remove_detached(wrapper);
+    nodes
+}
+
+/// Turn the detached brace group `group` holding a declarative, read under
+/// `outer`, into a unit, or into a leaf when it must stay in place.
+#[allow(clippy::too_many_arguments)]
+fn group_unit(
+    ast: &mut Ast,
+    group: NodeId,
+    outer: AttributeState,
+    mode: ContentMode,
+    cx: ListCx,
+    prev: Option<NodeId>,
+    env: Option<NodeId>,
+    pass: &mut Pass<'_>,
+) -> Item {
+    let children = ast.children(group).to_vec();
+    let group_cx = cx.with_kind(ListKind::Plain);
+    let frozen = is_frozen_unit(ast, group, &children, mode, cx.bars)
+        || capture_hazard(ast, pass, mode, prev.iter(), env, children.iter());
+    if frozen {
+        process_container(ast, group, outer, mode, group_cx, pass);
+        // An ordinary group holding a single same-mode prefix wrapper renders
+        // as that wrapper.
+        if let [only] = *ast.children(group)
+            && is_same_mode_prefix(ast, only, mode)
+            && !capture_hazard(ast, pass, mode, prev.iter(), env, std::iter::once(&only))
+        {
+            pass.mark_changed();
+            ast.detach_children_range(group, 0..1);
+            ast.remove_detached(group);
+            return Item::Leaf(Leaf::new(only, outer, covered_axes(ast, only, mode)));
+        }
+        return Item::Leaf(Leaf::new(group, outer, covered_axes(ast, group, mode)));
+    }
+
+    pass.mark_changed();
+    let nodes = ast.detach_children_range(group, 0..children.len());
+    let (items, final_state) = collect(ast, &nodes, None, outer, mode, group_cx, None, pass);
+    record_trailing_empty_segment(&items, final_state, outer, mode, pass);
+    if items.is_empty() {
+        // A group left empty keeps its braces: `{\bf}` stays `{}`.
+        return Item::Leaf(Leaf::new(group, outer, 0));
+    }
+    ast.remove_detached(group);
+    Item::Unit(Unit::new(outer, items, mode))
+}
+
+fn record_trailing_empty_segment(
+    items: &[Item],
+    final_state: AttributeState,
+    start: AttributeState,
+    mode: ContentMode,
+    pass: &mut Pass<'_>,
+) {
+    let segment_state = items.last().map_or(start, Item::state);
+    if !final_state.diff_axes(segment_state, mode).is_empty() {
+        pass.lower_attributes(|report| report.eliminated_empty_segments += 1);
+    }
+}
+
+fn is_same_mode_prefix(ast: &Ast, node: NodeId, mode: ContentMode) -> bool {
+    lookup_prefix_at(ast, node, mode).is_some() && mandatory_content_child(ast, node).is_some()
+}
+
+const fn axis_bit(attr: Attr) -> u8 {
+    1 << attr as u8
+}
+
+/// Prefix axes on which explicit attributes inside `node` govern every
+/// visible atom. Subtrees with an unknown or reset baseline and empty
+/// subtrees cover nothing.
+fn covered_axes(ast: &Ast, node: NodeId, mode: ContentMode) -> u8 {
+    match ast.node(node) {
+        Node::Command { .. } => {
+            let Some(entry) = lookup_prefix_at(ast, node, mode) else {
+                return 0;
+            };
+            match mandatory_content_child(ast, node) {
+                Some(body) if !is_empty_body(ast, body) => {
+                    axis_bit(entry.set.attr) | covered_axes(ast, body, mode)
+                }
+                _ => 0,
+            }
+        }
+        Node::Group {
+            kind: GroupKind::Explicit | GroupKind::Implicit,
+            mode: group_mode,
+            children,
+        } if *group_mode == mode => {
+            let mut covered = u8::MAX;
+            let mut visible = false;
+            for &child in children {
+                if lookup_declarative_at(ast, child, mode).is_some()
+                    || is_plain_whitespace_node(ast, child)
+                {
+                    continue;
+                }
+                visible = true;
+                covered &= covered_axes(ast, child, mode);
+            }
+            if visible { covered } else { 0 }
+        }
+        Node::Scripted {
+            base,
+            subscript,
+            superscript,
+        } => [Some(*base), *subscript, *superscript]
+            .into_iter()
+            .flatten()
+            .fold(u8::MAX, |covered, part| {
+                covered & covered_axes(ast, part, mode)
+            }),
+        _ => 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Flattening and emission
+// ---------------------------------------------------------------------------
+
+fn emit_items(
+    ast: &mut Ast,
+    items: Vec<Item>,
+    base: AttributeState,
+    mode: ContentMode,
+    content_follows: bool,
+    pass: &mut Pass<'_>,
+) -> Vec<NodeId> {
+    let mut leaves = Vec::with_capacity(items.len());
+    flatten(ast, items, content_follows, mode, pass, &mut leaves);
+    emit(ast, leaves, base, mode, pass)
+}
+
+/// Decide outside-in which units are spliced into the enclosing list.
+///
+/// `content_follows` tells whether the enclosing list has items after `items`. A unit
+/// is spliced unless something follows it and a value without a prefix form
+/// inside it differs from the state before it: such a value can only be
+/// emitted as a declarative, which would leak onto what follows. A unit that
+/// stays is emitted on its own; a single resulting wrapper replaces it
+/// (`x{\rm\Large a}y` becomes `x\mathrm{\Large a}y`), and anything else is
+/// enclosed in an explicit group (`{\Large a}`).
+fn flatten(
+    ast: &mut Ast,
+    items: Vec<Item>,
+    content_follows: bool,
+    mode: ContentMode,
+    pass: &mut Pass<'_>,
+    out: &mut Vec<Leaf>,
+) {
+    // Units emptied by lowering do not count as later content.
+    let mut rest_has_content: Vec<bool> = Vec::with_capacity(items.len());
+    let mut any = content_follows;
+    for item in items.iter().rev() {
+        rest_has_content.push(any);
+        any |= has_content(std::slice::from_ref(item));
+    }
+    rest_has_content.reverse();
+    for (item, later) in items.into_iter().zip(rest_has_content) {
+        match item {
+            Item::Leaf(leaf) => out.push(leaf),
+            Item::Unit(unit) => {
+                if !later || !unit.leaks {
+                    flatten(ast, unit.items, later, mode, pass, out);
+                    continue;
+                }
+                let outer = unit.outer;
+                let mut nodes = emit_items(ast, unit.items, outer, mode, false, pass);
+                let node = match nodes.as_slice() {
+                    [] => continue,
+                    [only] if is_same_mode_prefix(ast, *only, mode) => *only,
+                    _ => {
+                        nodes.shrink_to_fit();
+                        ast.new_node(Node::Group {
+                            children: nodes,
+                            kind: GroupKind::Explicit,
+                            mode,
+                        })
+                    }
+                };
+                out.push(Leaf {
+                    enclosed: true,
+                    ..Leaf::new(node, outer, covered_axes(ast, node, mode))
+                });
+            }
+        }
+    }
+}
+
+/// Axes with prefix forms, outermost first. Text wrappers nest family, then
+/// series, then shape (`\textbf{\textit{x}}`).
+fn prefix_axes(mode: ContentMode) -> &'static [Attr] {
+    match mode {
+        ContentMode::Math => &[Attr::MathFont],
+        ContentMode::Text => &[Attr::TextFamily, Attr::TextSeries, Attr::TextShape],
+    }
+}
+
+/// Emit flat leaves against `base`.
+///
+/// Prefix axes are emitted first, in fixed order, as maximal runs of equal
+/// values: a run whose value differs from the state in effect becomes a
+/// canonical wrapper, unless every leaf of the run already covers that axis.
+/// Values without a prefix form are then emitted as declaratives, tracking the
+/// state each declarative establishes in its list. A value that a top-level
+/// run's first leaf and every later leaf share is declared once before that
+/// run (`\scriptstyle \mathbf{x} \mathrm{y}`), unless the run is a single
+/// trailing wrapper (`\mathrm{\Large a}`). Any other value is declared right
+/// before its leaf, inside the innermost new wrapper
+/// (`\mathbf{x} \mathrm{a \Large b} \mathbf{\Large c}`).
+fn emit(
+    ast: &mut Ast,
+    leaves: Vec<Leaf>,
+    base: AttributeState,
+    mode: ContentMode,
+    pass: &mut Pass<'_>,
+) -> Vec<NodeId> {
+    let mut leaves = if mode == ContentMode::Math {
+        split_math_whitespace(ast, leaves, pass)
+    } else {
+        leaves
+    };
+    cover_empty_groups(ast, &mut leaves);
+    let mut out = Vec::with_capacity(leaves.len());
+    let mut established = base;
+    emit_runs(
+        ast,
+        &leaves,
+        &mut established,
+        prefix_axes(mode),
+        mode,
+        true,
+        pass,
+        &mut out,
+    );
+    out
+}
+
+/// An empty brace group shows no attribute, so it covers every axis: it is
+/// emitted bare rather than as the only content of a new wrapper, which would
+/// drop it.
+fn cover_empty_groups(ast: &Ast, leaves: &mut [Leaf]) {
+    for leaf in leaves {
+        if !leaf.barrier && is_empty_brace_group(ast, leaf.node) {
+            leaf.covered = u8::MAX;
+        }
+    }
+}
+
+/// Split boundary whitespace off math text leaves; whitespace stays outside
+/// new wrappers.
+fn split_math_whitespace(ast: &mut Ast, leaves: Vec<Leaf>, pass: &mut Pass<'_>) -> Vec<Leaf> {
+    let mut out = Vec::with_capacity(leaves.len());
+    let mut parts = Vec::with_capacity(3);
+    for leaf in leaves {
+        if leaf.barrier {
+            out.push(leaf);
+            continue;
+        }
+        parts.clear();
+        push_split_text_boundary_whitespace(ast, leaf.node, pass, &mut parts);
+        for &part in &parts {
+            out.push(Leaf {
+                node: part,
+                barrier: is_plain_whitespace_node(ast, part),
+                ..leaf
+            });
+        }
+    }
+    out
+}
+
+/// How a run of leaves sharing one prefix-axis value is emitted.
+#[derive(Clone, Copy)]
+enum RunForm {
+    /// In place: the value is already in effect, has no prefix form, or every
+    /// leaf covers the axis.
+    Bare,
+    /// After the canonical declarative, kept to avoid a boundary capture.
+    Declarative(CommandRef, AttributeSet),
+    /// Inside a new canonical wrapper.
+    Wrapped(CommandRef, AttributeSet),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_runs(
+    ast: &mut Ast,
+    leaves: &[Leaf],
+    established: &mut AttributeState,
+    axes: &[Attr],
+    mode: ContentMode,
+    hoist: bool,
+    pass: &mut Pass<'_>,
+    out: &mut Vec<NodeId>,
+) {
+    let Some((&attr, inner_axes)) = axes.split_first() else {
+        for leaf in leaves {
+            if !leaf.barrier {
+                emit_declaratives(
+                    ast,
+                    leaf,
+                    std::slice::from_ref(leaf),
+                    established,
+                    mode,
+                    pass,
+                    out,
+                );
+            }
+            out.push(leaf.node);
+        }
+        return;
+    };
+    let mut index = 0;
+    while index < leaves.len() {
+        let first = leaves[index];
+        if first.barrier {
+            out.push(first.node);
+            index += 1;
+            continue;
+        }
+        let value = first.state.get(attr);
+        let end = leaves[index..]
+            .iter()
+            .position(|leaf| leaf.barrier || leaf.state.get(attr) != value)
+            .map_or(leaves.len(), |offset| index + offset);
+        let suffix = &leaves[index..];
+        let run = &leaves[index..end];
+        index = end;
+        let form = run_form(
+            ast,
+            run,
+            &leaves[end..],
+            attr,
+            *established,
+            out.last(),
+            pass,
+        );
+        if run_misplaced(run, form, value, *established, attr) {
+            pass.unsettled = true;
+        }
+        // A declarative that the rest of the list shares is emitted once before
+        // the run, unless the run is a single trailing wrapper, which keeps it
+        // inside (`\mathrm{\Large a}`).
+        let more = leaves[end..].iter().any(|leaf| !leaf.barrier);
+        if hoist && (more || !matches!(form, RunForm::Wrapped(..))) {
+            emit_declaratives(ast, &first, suffix, established, mode, pass, out);
+        }
+        match form {
+            RunForm::Bare => emit_runs(ast, run, established, inner_axes, mode, false, pass, out),
+            RunForm::Declarative(declarative, set) => {
+                out.push(new_declarative_node(ast, declarative));
+                established.set(set);
+                pass.mark_changed();
+                pass.lower_attributes(|report| report.record_emitted_declarative(set));
+                emit_runs(ast, run, established, inner_axes, mode, false, pass, out);
+            }
+            RunForm::Wrapped(prefix, set) => {
+                let mut inner = *established;
+                inner.set(set);
+                let mut children = Vec::with_capacity(run.len());
+                emit_runs(
+                    ast,
+                    run,
+                    &mut inner,
+                    inner_axes,
+                    mode,
+                    false,
+                    pass,
+                    &mut children,
+                );
+                // The next pass reads a wrapper that declares a value inside as
+                // a leaking unit, kept enclosed under the state before it,
+                // which may regroup the runs around it.
+                if more
+                    && children
+                        .iter()
+                        .any(|&child| lookup_declarative_at(ast, child, mode).is_some())
+                {
+                    pass.unsettled = true;
+                }
+                push_wrapper(ast, prefix, children, set, mode, pass, out);
+            }
+        }
+    }
+}
+
+/// Whether the run places leaves where the next pass reads them differently.
+///
+/// A covered run left bare under another value was normalized inside against
+/// its own value, so inner wrappers may restate the value in effect
+/// (`\mathbf{a \over \rm \mathbf{b}}`). An enclosed unit closing a new
+/// wrapper has nothing after it inside that wrapper, so the next pass may
+/// splice it.
+fn run_misplaced(
+    run: &[Leaf],
+    form: RunForm,
+    value: Option<AttrValue>,
+    established: AttributeState,
+    attr: Attr,
+) -> bool {
+    match form {
+        RunForm::Bare => value != established.get(attr),
+        RunForm::Declarative(..) => false,
+        RunForm::Wrapped(..) => run.last().is_some_and(|leaf| leaf.enclosed),
+    }
+}
+
+/// The form of `run`, a maximal run of leaves sharing one value on `attr`,
+/// between the node emitted before it, `previous`, and the `later` leaves.
+fn run_form(
+    ast: &Ast,
+    run: &[Leaf],
+    later: &[Leaf],
+    attr: Attr,
+    established: AttributeState,
+    previous: Option<&NodeId>,
+    pass: &Pass<'_>,
+) -> RunForm {
+    let mode = attr.mode();
+    let value = run[0].state.get(attr);
+    let Some(value) = value.filter(|&value| established.get(attr) != Some(value)) else {
+        return RunForm::Bare;
+    };
+    let Some(target) = lookup_target(attr, value, mode) else {
+        return RunForm::Bare;
+    };
+    let Some(prefix) = target.prefix else {
+        return RunForm::Bare;
+    };
+    let set = AttributeSet::new(attr, value);
+    if !run.iter().all(|leaf| leaf.covered & axis_bit(attr) != 0) {
+        return RunForm::Wrapped(prefix, set);
+    }
+    // Leaving a covered run unwrapped could let the preceding node read it,
+    // as `\Im` would read `{\mathit{x}}` once `\bf` is gone in the `physics`
+    // `\Im\bf{\mathit x}`.
+    let nodes = run.iter().map(|leaf| &leaf.node);
+    if !capture_hazard(ast, pass, mode, previous.into_iter(), None, nodes) {
+        return RunForm::Bare;
+    }
+    // A covered run that the preceding node would read keeps the source
+    // declarative in place (`\Im\bf{\mathit{x}}`), as long as every later leaf
+    // of this math list has a value it can be emitted against.
+    let later_known = later
+        .iter()
+        .all(|leaf| leaf.barrier || leaf.state.get(attr).is_some());
+    if mode == ContentMode::Math && later_known {
+        RunForm::Declarative(target.declarative, set)
+    } else {
+        RunForm::Wrapped(prefix, set)
+    }
+}
+
+/// Emit, before `leaf`, the declaratives for values without a prefix form
+/// that differ from the established state and that every leaf of `shared`
+/// has. Style precedes size, which precedes a font without a prefix
+/// (`\scriptstyle \large \oldstyle 1`).
+fn emit_declaratives(
+    ast: &mut Ast,
+    leaf: &Leaf,
+    shared: &[Leaf],
+    established: &mut AttributeState,
+    mode: ContentMode,
+    pass: &mut Pass<'_>,
+    out: &mut Vec<NodeId>,
+) {
+    let axes = AttributeState::axis_order(mode).iter().rev();
+    for set in leaf.state.missing_from(*established, axes) {
+        if !attribute_needs_local_declarative(set.attr, set.value, mode)
+            || shared
+                .iter()
+                .any(|other| !other.barrier && other.state.get(set.attr) != Some(set.value))
+        {
+            continue;
+        }
+        let Some(target) = lookup_target(set.attr, set.value, mode) else {
+            continue;
+        };
+        out.push(new_declarative_node(ast, target.declarative));
+        established.set(set);
+        pass.mark_changed();
+        pass.lower_attributes(|report| report.record_emitted_declarative(set));
+    }
+}
+
+fn push_wrapper(
+    ast: &mut Ast,
+    prefix: CommandRef,
+    children: Vec<NodeId>,
+    set: AttributeSet,
+    mode: ContentMode,
+    pass: &mut Pass<'_>,
+    out: &mut Vec<NodeId>,
+) {
+    let children = absorb_groups(ast, children, mode, pass, group_structures_wrapper_body);
+    let structured = matches!(children[..], [group] if is_brace_group(ast, group)
+        && ast.node(group).content_mode() == Some(mode)
+        && group_structures_wrapper_body(ast, group));
+    // A kept group that declares a value is a unit closing the wrapper, which
+    // the next pass may splice into it.
+    if structured && has_direct_declarative_marker(ast, children[0], mode) {
+        pass.unsettled = true;
+    }
+    let body = match children[..] {
+        [] => return,
+        // An implicit slot group keeps a kept group's own braces in print.
+        [only] if !structured => only,
+        _ => ast.new_node(Node::Group {
+            children,
+            kind: GroupKind::Implicit,
+            mode,
+        }),
+    };
+    pass.mark_changed();
+    let command = new_wrapper_node(ast, prefix, body, mode);
+    pass.lower_attributes(|report| report.record_emitted_prefix(set));
+    out.push(command);
+}
+
+/// Fold a lone same-mode brace group in `children`, the content of a new
+/// wrapper, into the wrapper's body. A rebuilt argument owns its container,
+/// so that container is normalized now rather than on the next pass: a group
+/// holding several nodes becomes the body as an implicit group, and one
+/// holding at most one node gives way to its content. A group that `keep`
+/// selects is left as it is.
+fn absorb_groups(
+    ast: &mut Ast,
+    mut children: Vec<NodeId>,
+    mode: ContentMode,
+    pass: &mut Pass<'_>,
+    keep: impl Fn(&Ast, NodeId) -> bool,
+) -> Vec<NodeId> {
+    while let [group] = children[..]
+        && is_brace_group(ast, group)
+        && ast.node(group).content_mode() == Some(mode)
+        && !keep(ast, group)
+    {
+        pass.mark_changed();
+        let len = ast.children(group).len();
+        if len > 1 {
+            if let Some(Node::Group { kind, .. }) = ast.node_opt_mut(group) {
+                *kind = GroupKind::Implicit;
+            }
+            break;
+        }
+        children = ast.detach_children_range(group, 0..len);
+        ast.remove_detached(group);
+    }
+    children
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
 
 fn inherited_for_child_mode(
     inherited: AttributeState,
@@ -763,143 +2355,6 @@ fn command_inherits_text_attributes(name: &str) -> bool {
     matches!(name, "underline" | "textcolor")
 }
 
-fn single_content_replacement(
-    ast: &mut Ast,
-    mut nodes: Vec<NodeId>,
-    mode: ContentMode,
-    recorder: &mut Pass<'_>,
-) -> NodeId {
-    if nodes.len() == 1 {
-        return nodes.pop().expect("single content node should exist");
-    }
-
-    recorder.mark_changed();
-    ast.new_node(Node::Group {
-        children: nodes,
-        kind: GroupKind::Implicit,
-        mode,
-    })
-}
-
-// ---------------------------------------------------------------------------
-// Container rebuild
-// ---------------------------------------------------------------------------
-
-fn process_container(
-    ast: &mut Ast,
-    container: NodeId,
-    inherited: AttributeState,
-    mode: ContentMode,
-    recorder: &mut Pass<'_>,
-) {
-    let len = ast.children(container).len();
-    if len == 0 {
-        return;
-    }
-
-    if !ast
-        .children(container)
-        .iter()
-        .any(|&child| is_direct_attribute_node(ast, child, mode))
-    {
-        let mut after_unknown = false;
-        for index in 0..len {
-            let child = ast.children(container)[index];
-            let child_inherited = if after_unknown && is_brace_group(ast, child) {
-                inherited.with_mode_reset(mode)
-            } else {
-                inherited
-            };
-            after_unknown = next_after_unknown(ast, child, after_unknown);
-            canonicalize_subtree(ast, child, child_inherited, mode, recorder);
-        }
-        return;
-    }
-
-    // Environment bodies may be alignments. The root is not a cell, so a
-    // top-level `\\` keeps the running state.
-    let cells = mode == ContentMode::Math && is_brace_group(ast, container);
-
-    let env = ast
-        .parent(container)
-        .filter(|link| link.slot == Slot::EnvBody)
-        .and_then(|_| ast.parent_id(container));
-    let detached = ast.detach_children_range(container, 0..len);
-    let collected =
-        collect_detached_children(ast, &detached, inherited, mode, cells, env, recorder);
-    record_trailing_empty_segment(
-        &collected.pairs,
-        collected.final_state,
-        inherited,
-        mode,
-        recorder,
-    );
-    let rebuilt = segment_and_emit(ast, collected.pairs, inherited, mode, cells, recorder);
-    if rebuilt != detached {
-        recorder.mark_changed();
-    }
-    let removed = ast.replace_children(container, rebuilt);
-    debug_assert!(removed.is_empty());
-}
-
-/// Collect a detached child list starting from `inherited`.
-///
-/// With `cells`, every alignment separator in the list restores `inherited`,
-/// closing declarative scopes opened in the preceding cell. `env` is the
-/// environment whose body the list is, if any.
-fn collect_detached_children(
-    ast: &mut Ast,
-    children: &[NodeId],
-    inherited: AttributeState,
-    mode: ContentMode,
-    cells: bool,
-    env: Option<NodeId>,
-    recorder: &mut Pass<'_>,
-) -> CollectResult {
-    let mut pairs = Vec::with_capacity(children.len());
-    let mut state = inherited;
-    let mut after_unknown = false;
-
-    for (index, &child) in children.iter().enumerate() {
-        if cells && is_alignment_separator(ast, child) {
-            state = inherited;
-            after_unknown = false;
-            pairs.push(Pair { state, node: child });
-            continue;
-        }
-        if vanishes(ast, child, state, mode)
-            && removal_creates_hazard(
-                ast,
-                state,
-                mode,
-                pairs.last(),
-                &children[index + 1..],
-                env,
-                recorder,
-            )
-        {
-            after_unknown = false;
-            pairs.push(Pair { state, node: child });
-            continue;
-        }
-        // Brace groups immediately following an unknown command may be its
-        // unattached arguments; keep their braces and reset inherited
-        // attributes fail-closed inside them.
-        if after_unknown && is_brace_group(ast, child) {
-            canonicalize_subtree(ast, child, state.with_mode_reset(mode), mode, recorder);
-            pairs.push(Pair { state, node: child });
-            continue;
-        }
-        after_unknown = next_after_unknown(ast, child, after_unknown);
-        collect_detached_child(ast, child, &mut state, mode, recorder, &mut pairs);
-    }
-
-    CollectResult {
-        pairs,
-        final_state: state,
-    }
-}
-
 /// Whether `child` would vanish without a trace: a redundant declarative or
 /// a prefix with an empty body.
 ///
@@ -928,29 +2383,39 @@ fn removal_creates_hazard(
     ast: &Ast,
     state: AttributeState,
     mode: ContentMode,
-    last: Option<&Pair>,
+    last: Option<&Leaf>,
     after: &[NodeId],
     env: Option<NodeId>,
-    recorder: &Pass<'_>,
+    pass: &Pass<'_>,
 ) -> bool {
-    let parse_ctx = recorder.parse_ctx;
-    let catalog = |mode| parse_ctx.catalog(mode);
-    let Some(last) = last else {
-        return env.is_some_and(|env| {
-            environment_captures_in(ast, catalog, mode, env, after.iter(), AfterEnd::Open)
-        });
-    };
-    if last.state != state {
-        return false;
+    match last {
+        Some(last) if last.state != state => false,
+        _ => {
+            let before = last.map(|leaf| &leaf.node).into_iter();
+            capture_hazard(ast, pass, mode, before, env, after.iter())
+        }
     }
-    sequence_boundary_hazard(
-        ast,
-        catalog,
-        mode,
-        std::iter::once(&last.node),
-        after.iter(),
-        AfterEnd::Open,
-    )
+}
+
+/// Whether the nodes before a boundary (`before`, nearest first) would read
+/// the nodes after it (`after`) as arguments, or `env` would read them when
+/// nothing precedes. What follows `after` is not known.
+fn capture_hazard<'a>(
+    ast: &Ast,
+    pass: &Pass<'_>,
+    mode: ContentMode,
+    before: impl Iterator<Item = &'a NodeId> + Clone,
+    env: Option<NodeId>,
+    after: impl Iterator<Item = &'a NodeId> + Clone,
+) -> bool {
+    let parse_ctx = pass.parse_ctx;
+    let catalog = |mode| parse_ctx.catalog(mode);
+    if before.clone().next().is_none() {
+        return env.is_some_and(|env| {
+            environment_captures_in(ast, catalog, mode, env, after, AfterEnd::Open)
+        });
+    }
+    sequence_boundary_hazard(ast, catalog, mode, before, after, AfterEnd::Open)
 }
 
 /// Whether a prefix body holds nothing but nested empty brace groups.
@@ -963,285 +2428,10 @@ fn is_empty_body(ast: &Ast, body: NodeId) -> bool {
         }
 }
 
-fn collect_detached_child(
-    ast: &mut Ast,
-    child: NodeId,
-    state: &mut AttributeState,
-    mode: ContentMode,
-    recorder: &mut Pass<'_>,
-    pairs: &mut Vec<Pair>,
-) {
-    if !recorder.is_relevant(child) {
-        pairs.push(Pair {
-            state: *state,
-            node: child,
-        });
-        return;
-    }
-    if let Some(entry) = lookup_declarative_at(ast, child, mode) {
-        consume_declarative(ast, child, state, entry, recorder);
-        return;
-    }
-
-    if let Some(entry) = lookup_prefix_at(ast, child, mode)
-        && mandatory_content_child(ast, child).is_some()
-    {
-        let previous = *state;
-        let body_pairs = collect_prefix_body(ast, child, previous, entry, mode, recorder);
-        recorder.lower_attributes(|report| {
-            if prefix_is_fully_absorbed(previous, entry.set, &body_pairs) {
-                report.record_redundant_prefix(entry.set);
-            }
-        });
-        pairs.extend(body_pairs);
-        ast.remove_detached(child);
-        return;
-    }
-
-    if let Some((entry, child_mode)) = lookup_prefix_for_content_mode(ast, child, mode) {
-        let previous = inherited_for_child_mode(*state, mode, child_mode);
-        let body_pairs = collect_prefix_body(ast, child, previous, entry, child_mode, recorder);
-        recorder.lower_attributes(|report| {
-            if prefix_is_fully_absorbed(previous, entry.set, &body_pairs) {
-                report.record_redundant_prefix(entry.set);
-            }
-        });
-        let rebuilt = segment_and_emit(ast, body_pairs, previous, child_mode, false, recorder);
-        pairs.extend(rebuilt.into_iter().map(|node| Pair {
-            state: *state,
-            node,
-        }));
-        ast.remove_detached(child);
-        return;
-    }
-
-    if is_brace_group(ast, child) {
-        pairs.extend(collect_brace_group(
-            ast, child, *state, mode, false, recorder,
-        ));
-        return;
-    }
-
-    canonicalize_subtree(ast, child, *state, mode, recorder);
-    pairs.push(Pair {
-        state: *state,
-        node: child,
-    });
-}
-
-fn consume_declarative(
-    ast: &mut Ast,
-    node: NodeId,
-    state: &mut AttributeState,
-    entry: &'static DeclarativeEntry,
-    recorder: &mut Pass<'_>,
-) {
-    recorder.mark_changed();
-    recorder.lower_attributes(|report| report.record_consumed_declarative(entry.set));
-    if !state.set(entry.set) {
-        recorder.lower_attributes(|report| report.record_redundant_declarative(entry.set));
-    }
-    ast.remove_detached(node);
-}
-
-fn collect_prefix_body(
-    ast: &mut Ast,
-    prefix: NodeId,
-    previous: AttributeState,
-    entry: &'static PrefixEntry,
-    mode: ContentMode,
-    recorder: &mut Pass<'_>,
-) -> Vec<Pair> {
-    recorder.mark_changed();
-    recorder.lower_attributes(|report| report.record_consumed_prefix(entry.set));
-    let mut body_state = previous;
-    body_state.set(entry.set);
-    let mut body =
-        mandatory_content_child(ast, prefix).expect("registered prefix should have a body");
-    // The argument's own scope also encloses every directly nested brace
-    // group. Consume those redundant containers before collecting attributes,
-    // so rebuilt singleton arguments are already a local fixed point.
-    while is_brace_group(ast, body) {
-        let [child] = ast.children(body) else {
-            break;
-        };
-        let child = *child;
-        if !is_brace_group(ast, child) {
-            break;
-        }
-        ast.detach_children_range(body, 0..1);
-        ast.replace_content_child(body, child);
-        ast.remove_detached(body);
-        body = child;
-    }
-
-    match ast.node(body) {
-        Node::Group {
-            kind: GroupKind::Explicit | GroupKind::Implicit,
-            ..
-        } => {
-            let len = ast.children(body).len();
-            let detached = ast.detach_children_range(body, 0..len);
-            detach_body_from_prefix(ast, body, mode);
-            let collected =
-                collect_detached_children(ast, &detached, body_state, mode, false, None, recorder);
-            record_trailing_empty_segment(
-                &collected.pairs,
-                collected.final_state,
-                body_state,
-                mode,
-                recorder,
-            );
-            // A prefix argument is one scope. Declarative-only effects inside it
-            // have to be normalized in that group; lifting them would emit the
-            // declaration beside the rebuilt wrapper.
-            if pairs_require_local_declarative(&collected.pairs, body_state, mode) {
-                let absorbed = prefix_is_fully_absorbed(previous, entry.set, &collected.pairs);
-                let mut nodes =
-                    segment_and_emit(ast, collected.pairs, body_state, mode, false, recorder);
-                if absorbed {
-                    // Rebuilding can move a declarative inside an overriding prefix.
-                    // Mark newly emitted nodes so recollection visits them.
-                    if let Some(relevant) = &mut recorder.relevant {
-                        let tables = lookup_tables();
-                        for &node in &nodes {
-                            mark_relevant_subtrees(ast, node, mode, tables, relevant);
-                        }
-                    }
-                    let recollected = collect_detached_children(
-                        ast, &nodes, body_state, mode, false, None, recorder,
-                    );
-                    if !pairs_require_local_declarative(&recollected.pairs, body_state, mode) {
-                        ast.remove_detached(body);
-                        return recollected.pairs;
-                    }
-                    nodes =
-                        segment_and_emit(ast, recollected.pairs, body_state, mode, false, recorder);
-                }
-                let removed = ast.replace_children(body, nodes);
-                debug_assert!(removed.is_empty());
-                vec![Pair {
-                    state: body_state,
-                    node: body,
-                }]
-            } else {
-                ast.remove_detached(body);
-                collected.pairs
-            }
-        }
-        _ => {
-            detach_body_from_prefix(ast, body, mode);
-            collect_single_detached_node(ast, body, body_state, mode, recorder).pairs
-        }
-    }
-}
-
-fn detach_body_from_prefix(ast: &mut Ast, body: NodeId, mode: ContentMode) {
-    let placeholder = empty_implicit_group(ast, mode);
-    ast.replace_content_child(body, placeholder);
-}
-
-fn collect_brace_group(
-    ast: &mut Ast,
-    group: NodeId,
-    inherited: AttributeState,
-    mode: ContentMode,
-    cells: bool,
-    recorder: &mut Pass<'_>,
-) -> Vec<Pair> {
-    if !has_direct_declarative_marker(ast, group, mode) {
-        canonicalize_subtree(ast, group, inherited, mode, recorder);
-        return vec![Pair {
-            state: inherited,
-            node: group,
-        }];
-    }
-
-    let len = ast.children(group).len();
-    let detached = ast.detach_children_range(group, 0..len);
-    let inner = collect_detached_children(ast, &detached, inherited, mode, cells, None, recorder);
-    record_trailing_empty_segment(&inner.pairs, inner.final_state, inherited, mode, recorder);
-
-    // Keep the original braces when any carried effect still needs a declarative.
-    // Prefix-only effects may be lifted; the caller continues with `inherited`,
-    // which is the state from before this group.
-    if pairs_require_local_declarative(&inner.pairs, inherited, mode) {
-        let nodes = segment_and_emit(ast, inner.pairs, inherited, mode, cells, recorder);
-        if nodes != detached {
-            recorder.mark_changed();
-        }
-        let removed = ast.replace_children(group, nodes);
-        debug_assert!(removed.is_empty());
-        return vec![Pair {
-            state: inherited,
-            node: group,
-        }];
-    }
-
-    if !inner.pairs.is_empty() && inner.pairs.iter().any(|pair| pair.state != inherited) {
-        recorder.mark_changed();
-        ast.remove_detached(group);
-        return inner.pairs;
-    }
-
-    let nodes: Vec<NodeId> = inner.pairs.into_iter().map(|pair| pair.node).collect();
-    if nodes != detached {
-        recorder.mark_changed();
-    }
-    let removed = ast.replace_children(group, nodes);
-    debug_assert!(removed.is_empty());
-    vec![Pair {
-        state: inherited,
-        node: group,
-    }]
-}
-
-fn collect_single_detached_node(
-    ast: &mut Ast,
-    node: NodeId,
-    inherited: AttributeState,
-    mode: ContentMode,
-    recorder: &mut Pass<'_>,
-) -> CollectResult {
-    let mut pairs = Vec::with_capacity(1);
-    let mut state = inherited;
-    collect_detached_child(ast, node, &mut state, mode, recorder, &mut pairs);
-    record_trailing_empty_segment(&pairs, state, inherited, mode, recorder);
-    CollectResult {
-        pairs,
-        final_state: state,
-    }
-}
-
-fn record_trailing_empty_segment(
-    pairs: &[Pair],
-    final_state: AttributeState,
-    inherited: AttributeState,
-    mode: ContentMode,
-    recorder: &mut Pass<'_>,
-) {
-    recorder.lower_attributes(|report| {
-        let segment_state = pairs.last().map_or(inherited, |pair| pair.state);
-        if !final_state.diff_axes(segment_state, mode).is_empty() {
-            report.eliminated_empty_segments += 1;
-        }
-    });
-}
-
 fn has_direct_declarative_marker(ast: &Ast, group: NodeId, mode: ContentMode) -> bool {
     ast.children(group)
         .iter()
         .any(|child| lookup_declarative_at(ast, *child, mode).is_some())
-}
-
-fn is_alignment_separator(ast: &Ast, node: NodeId) -> bool {
-    match ast.node(node) {
-        Node::AlignmentTab => true,
-        Node::Command { name, .. } => [&base::cmd::_BACKSLASH, &base::cmd::NEWLINE, &base::cmd::CR]
-            .iter()
-            .any(|command| command.name == name),
-        _ => false,
-    }
 }
 
 fn is_brace_group(ast: &Ast, node: NodeId) -> bool {
@@ -1294,32 +2484,6 @@ fn empty_implicit_group(ast: &mut Ast, mode: ContentMode) -> NodeId {
     })
 }
 
-fn pairs_require_local_declarative(
-    pairs: &[Pair],
-    baseline: AttributeState,
-    mode: ContentMode,
-) -> bool {
-    pairs
-        .iter()
-        .any(|pair| state_requires_local_declarative(pair.state, baseline, mode))
-}
-
-fn state_requires_local_declarative(
-    state: AttributeState,
-    baseline: AttributeState,
-    mode: ContentMode,
-) -> bool {
-    state
-        .diff_axes(baseline, mode)
-        .as_slice()
-        .iter()
-        .any(|&attr| {
-            state
-                .get(attr)
-                .is_some_and(|value| attribute_needs_local_declarative(attr, value, mode))
-        })
-}
-
 /// True when the canonical target for this value has no prefix wrapper.
 ///
 /// The decision comes from `data.yaml` via [`lookup_target`]. A missing target
@@ -1331,115 +2495,14 @@ fn attribute_needs_local_declarative(attr: Attr, value: AttrValue, mode: Content
     }
 }
 
-fn prefix_is_fully_absorbed(
-    previous: AttributeState,
-    set: AttributeSet,
-    body_pairs: &[Pair],
-) -> bool {
-    let previous_value = previous.get(set.attr);
-    if previous_value == Some(set.value) {
-        return true;
-    }
-
-    body_pairs.is_empty()
-        || body_pairs
-            .iter()
-            .all(|pair| pair.state.get(set.attr) != Some(set.value))
-}
-
-fn segment_and_emit(
-    ast: &mut Ast,
-    pairs: Vec<Pair>,
-    inherited: AttributeState,
-    mode: ContentMode,
-    cells: bool,
-    recorder: &mut Pass<'_>,
-) -> Vec<NodeId> {
-    let mut rebuilt = Vec::with_capacity(pairs.len());
-    // `ambient` is the state actually in effect after the declarations emitted
-    // so far. Only a declarative that stays outside later prefix wrappers
-    // remains active for the next sibling. The next segment is diffed against
-    // this emitted state.
-    // Restoring an explicit value that matches the state from before the group
-    // still emits that known declarative. Nothing here invents a default style
-    // or size when the recorded value is absent.
-    let mut ambient = inherited;
-    let mut iter = pairs.into_iter().peekable();
-
-    // With `cells`, a separator collected at this level (it carries the list
-    // state) is its own segment and starts the next cell with no emitted
-    // declaration in effect. Separators lifted from a nested group with another
-    // state stay in that group's segment, as before.
-    let is_cell_separator = |ast: &Ast, pair: &Pair| {
-        cells && pair.state == inherited && is_alignment_separator(ast, pair.node)
-    };
-    while let Some(first) = iter.next() {
-        if is_cell_separator(ast, &first) {
-            ambient = inherited;
-            rebuilt.push(first.node);
-            continue;
-        }
-        let segment_state = first.state;
-        if segment_state.diff_axes(ambient, mode).is_empty() {
-            // No attribute wrapper or declarative is emitted for this run;
-            // push nodes directly (splitting boundary whitespace in math mode).
-            push_ambient_node(ast, first.node, mode, recorder, &mut rebuilt);
-            while let Some(next) = iter.peek() {
-                if next.state != segment_state || is_cell_separator(ast, next) {
-                    break;
-                }
-                let node = iter.next().expect("peeked segment pair should exist").node;
-                push_ambient_node(ast, node, mode, recorder, &mut rebuilt);
-            }
-            continue;
-        }
-
-        let mut segment = vec![first.node];
-
-        while let Some(next) = iter.peek() {
-            if next.state != segment_state || is_cell_separator(ast, next) {
-                break;
-            }
-            segment.push(iter.next().expect("peeked segment pair should exist").node);
-        }
-
-        let wrapped = wrap_with_canonical(ast, segment, segment_state, ambient, mode, recorder);
-        rebuilt.extend(wrapped.nodes);
-        ambient.merge_from(wrapped.outer_declaratives, mode);
-    }
-
-    rebuilt
-}
-
-fn push_ambient_node(
-    ast: &mut Ast,
-    node: NodeId,
-    mode: ContentMode,
-    recorder: &mut Pass<'_>,
-    out: &mut Vec<NodeId>,
-) {
-    if mode == ContentMode::Math && has_boundary_whitespace(ast, node) {
-        push_split_text_boundary_whitespace(ast, node, recorder, out);
-    } else {
-        out.push(node);
-    }
-}
-
 fn is_plain_whitespace_node(ast: &Ast, node: NodeId) -> bool {
     matches!(ast.node(node), Node::Text(text) if text.chars().all(char::is_whitespace))
-}
-
-fn segment_is_plain_whitespace(ast: &Ast, nodes: &[NodeId]) -> bool {
-    !nodes.is_empty()
-        && nodes
-            .iter()
-            .all(|node| is_plain_whitespace_node(ast, *node))
 }
 
 fn push_split_text_boundary_whitespace(
     ast: &mut Ast,
     node: NodeId,
-    recorder: &mut Pass<'_>,
+    pass: &mut Pass<'_>,
     out: &mut Vec<NodeId>,
 ) {
     let Node::Text(text) = ast.node(node) else {
@@ -1461,7 +2524,7 @@ fn push_split_text_boundary_whitespace(
     let middle = text[leading_len..trailing_start].to_string();
     let trailing = has_trailing.then(|| text[trailing_start..].to_string());
 
-    recorder.mark_changed();
+    pass.mark_changed();
     if let Some(leading) = leading {
         out.push(ast.new_node(Node::Text(leading)));
     }
@@ -1471,189 +2534,6 @@ fn push_split_text_boundary_whitespace(
     }
     ast.remove_detached(node);
 }
-
-fn split_whitespace_boundaries(
-    ast: &mut Ast,
-    nodes: Vec<NodeId>,
-    recorder: &mut Pass<'_>,
-) -> Vec<Vec<NodeId>> {
-    let mut out = Vec::new();
-    let mut current = Vec::new();
-    let mut split_buf = Vec::with_capacity(3);
-
-    for node in nodes {
-        split_buf.clear();
-        push_split_text_boundary_whitespace(ast, node, recorder, &mut split_buf);
-        for &part in &split_buf {
-            if is_plain_whitespace_node(ast, part) {
-                if !current.is_empty() {
-                    out.push(std::mem::take(&mut current));
-                }
-                out.push(vec![part]);
-            } else {
-                current.push(part);
-            }
-        }
-    }
-
-    if !current.is_empty() {
-        out.push(current);
-    }
-
-    out
-}
-
-struct WrappedSegment {
-    nodes: Vec<NodeId>,
-    outer_declaratives: AttributeState,
-}
-
-fn wrap_with_canonical(
-    ast: &mut Ast,
-    children: Vec<NodeId>,
-    state: AttributeState,
-    inherited: AttributeState,
-    mode: ContentMode,
-    recorder: &mut Pass<'_>,
-) -> WrappedSegment {
-    debug_assert!(
-        !children.is_empty(),
-        "segment_and_emit must not call wrap_with_canonical with an empty segment"
-    );
-
-    if matches!(mode, ContentMode::Text)
-        || !children
-            .iter()
-            .any(|&id| is_plain_whitespace_node(ast, id) || has_boundary_whitespace(ast, id))
-    {
-        return wrap_segment_with_canonical(ast, children, state, inherited, mode, recorder);
-    }
-
-    let mut rebuilt = Vec::with_capacity(children.len());
-    let mut outer_declaratives = AttributeState::default();
-    for run in split_whitespace_boundaries(ast, children, recorder) {
-        if segment_is_plain_whitespace(ast, &run) {
-            rebuilt.extend(run);
-            continue;
-        }
-        let wrapped = wrap_segment_with_canonical(ast, run, state, inherited, mode, recorder);
-        rebuilt.extend(wrapped.nodes);
-        outer_declaratives.merge_from(wrapped.outer_declaratives, mode);
-    }
-    WrappedSegment {
-        nodes: rebuilt,
-        outer_declaratives,
-    }
-}
-
-/// Wrap a non-empty segment body with the active attributes in mode-specific
-/// order: attributes with a `prefix` target wrap the body into an implicit
-/// group + prefix command (innermost first), while attributes without a prefix
-/// prepend the corresponding declarative.
-fn wrap_segment_with_canonical(
-    ast: &mut Ast,
-    mut children: Vec<NodeId>,
-    state: AttributeState,
-    inherited: AttributeState,
-    mode: ContentMode,
-    recorder: &mut Pass<'_>,
-) -> WrappedSegment {
-    let mut outer_declaratives = AttributeState::default();
-    for &attr in emit_axis_order(state, inherited, mode).as_slice() {
-        let Some(value) = state.get(attr) else {
-            continue;
-        };
-        let Some(target) = lookup_target(attr, value, mode) else {
-            continue;
-        };
-
-        if let Some(prefix) = target.prefix {
-            // A rebuilt argument owns its container. Normalize that container
-            // now rather than changing its shape on the next lowering pass.
-            while children.len() == 1 && is_brace_group(ast, children[0]) {
-                let group = children[0];
-                let Node::Group {
-                    mode: group_mode, ..
-                } = ast.node(group)
-                else {
-                    unreachable!()
-                };
-                if *group_mode != mode {
-                    break;
-                }
-                let len = ast.children(group).len();
-                if len > 1 {
-                    if let Some(Node::Group { kind, .. }) = ast.node_opt_mut(group)
-                        && *kind != GroupKind::Implicit
-                    {
-                        *kind = GroupKind::Implicit;
-                        recorder.mark_changed();
-                    }
-                    break;
-                }
-                recorder.mark_changed();
-                children = ast.detach_children_range(group, 0..len);
-                ast.remove_detached(group);
-            }
-            if children.is_empty() {
-                return WrappedSegment {
-                    nodes: Vec::new(),
-                    outer_declaratives: AttributeState::default(),
-                };
-            }
-            outer_declaratives = AttributeState::default();
-            recorder.mark_changed();
-            let group = if children.len() == 1 {
-                children.pop().expect("single content node should exist")
-            } else {
-                ast.new_node(Node::Group {
-                    children,
-                    kind: GroupKind::Implicit,
-                    mode,
-                })
-            };
-            let command = ast.new_node(Node::Command {
-                name: prefix.name.to_string(),
-                args: vec![mandatory_content_slot(group, mode)],
-                known: true,
-            });
-            recorder.lower_attributes(|report| {
-                report.record_emitted_prefix(AttributeSet::new(attr, value))
-            });
-            children = vec![command];
-        } else {
-            recorder.mark_changed();
-            children.insert(0, new_declarative_node(ast, target.declarative));
-            recorder.lower_attributes(|report| {
-                report.record_emitted_declarative(AttributeSet::new(attr, value));
-            });
-            outer_declaratives.set(AttributeSet::new(attr, value));
-        }
-    }
-
-    WrappedSegment {
-        nodes: children,
-        outer_declaratives,
-    }
-}
-
-fn emit_axis_order(
-    state: AttributeState,
-    inherited: AttributeState,
-    mode: ContentMode,
-) -> AxisList {
-    let mut axes = state.diff_axes(inherited, mode);
-    // Size is emitted before a math font so the font prefix wraps it
-    // (`\mathbf{\large x}`). Text size stays last, so it remains outside
-    // series and family prefixes. The wrapper returns the declarations that
-    // remain outside those prefixes, so callers update the ambient state from
-    // the actual emitted structure.
-    if matches!(mode, ContentMode::Math) && axes.as_slice() == [Attr::MathFont, Attr::MathSize] {
-        axes.axes.swap(0, 1);
-    }
-    axes
-}
-
 // ---------------------------------------------------------------------------
 // Lookups
 // ---------------------------------------------------------------------------
@@ -1829,6 +2709,14 @@ fn new_declarative_node(ast: &mut Ast, command: CommandRef) -> NodeId {
     })
 }
 
+fn new_wrapper_node(ast: &mut Ast, command: CommandRef, body: NodeId, mode: ContentMode) -> NodeId {
+    ast.new_node(Node::Command {
+        name: command.name.to_string(),
+        args: vec![mandatory_content_slot(body, mode)],
+        known: true,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1861,17 +2749,19 @@ mod tests {
             );
             let root = full.root();
             let mut full_recorder = ReportRecorder::collecting();
-            canonicalize_subtree(
+            visit_node(
                 &mut full,
                 root,
                 AttributeState::default(),
                 ContentMode::Math,
+                ListCx::ROOT,
                 &mut Pass {
                     relevant: None,
                     parse_ctx: &parser,
                     recorder: &mut full_recorder,
                     edges_buf: Vec::new(),
                     changed: false,
+                    unsettled: false,
                 },
             );
             let fast_after = fast.to_syntax_root();
