@@ -11,16 +11,19 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use arrow_array::{ArrayRef, RecordBatch, StringArray, UInt32Array};
+use arrow_array::builder::StringBuilder;
+use arrow_array::{Array, ArrayRef, RecordBatch, UInt32Array};
 use arrow_schema::{DataType, Field, Schema};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
-use texform_interface::syntax_node::ContentMode;
+use rustc_hash::FxHashMap;
+use texform_interface::syntax_node::{ContentMode, SyntaxNode};
 
 pub use texform_core::target_counter::{
     TargetCounter as FormulaCounter, TargetCounterKey, TargetKind as Kind, count_node,
+    visit_node_targets,
 };
 
 pub const COUNTER_MAP_SCHEMA_VERSION: &str = "2";
@@ -255,19 +258,41 @@ fn mode_str(mode: ContentMode) -> &'static str {
 }
 
 /// Append-only row buffer used by the dump bin. `formula_row` is the 0-based physical
-/// row index in the source corpus parquet; target entries come from a `FormulaCounter`.
-#[derive(Default)]
+/// row index in the source corpus parquet; target entries come from a `FormulaCounter`
+/// or directly from a parsed `SyntaxNode`.
 pub struct RowBuffer {
     formula_row: Vec<u32>,
-    name: Vec<String>,
-    kind: Vec<&'static str>,
-    mode: Vec<&'static str>,
+    name: StringBuilder,
+    kind: Vec<Kind>,
+    mode: Vec<ContentMode>,
     count: Vec<u32>,
+}
+
+impl Default for RowBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RowBuffer {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            formula_row: Vec::new(),
+            name: StringBuilder::new(),
+            kind: Vec::new(),
+            mode: Vec::new(),
+            count: Vec::new(),
+        }
+    }
+
+    pub fn with_capacity(rows: usize) -> Self {
+        Self {
+            formula_row: Vec::with_capacity(rows),
+            name: StringBuilder::with_capacity(rows, rows.saturating_mul(8)),
+            kind: Vec::with_capacity(rows),
+            mode: Vec::with_capacity(rows),
+            count: Vec::with_capacity(rows),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -278,23 +303,91 @@ impl RowBuffer {
         self.formula_row.is_empty()
     }
 
+    #[inline]
+    fn push_row(
+        &mut self,
+        formula_row: u32,
+        name: &str,
+        kind: Kind,
+        mode: ContentMode,
+        count: u32,
+    ) {
+        self.formula_row.push(formula_row);
+        self.name.append_value(name);
+        self.kind.push(kind);
+        self.mode.push(mode);
+        self.count.push(count);
+    }
+
     /// Append all target counts under the given source corpus row index.
     pub fn extend_from_counter(&mut self, formula_row: u32, counter: &FormulaCounter) {
         for (key, count) in &counter.counts {
-            self.formula_row.push(formula_row);
-            self.name.push(key.name.clone());
-            self.kind.push(key.kind.as_str());
-            self.mode.push(mode_str(key.mode));
-            self.count.push(*count);
+            self.push_row(formula_row, &key.name, key.kind, key.mode, *count);
         }
     }
 
-    pub fn merge(&mut self, other: RowBuffer) {
-        self.formula_row.extend(other.formula_row);
-        self.name.extend(other.name);
-        self.kind.extend(other.kind);
-        self.mode.extend(other.mode);
-        self.count.extend(other.count);
+    /// Count targets in `node` and append them directly without allocating per-target
+    /// `String` keys or a temporary `HashMap` for the common small-formula case.
+    /// Returns `true` when at least one target row was appended.
+    pub fn extend_from_syntax(&mut self, formula_row: u32, node: &SyntaxNode) -> bool {
+        const SMALL_CAP: usize = 16;
+        let mut small: [(Kind, ContentMode, &str, u32); SMALL_CAP] =
+            [(Kind::Cmd, ContentMode::Math, "", 0); SMALL_CAP];
+        let mut small_len = 0_usize;
+        let mut overflow: Option<FxHashMap<(Kind, ContentMode, &str), u32>> = None;
+
+        visit_node_targets(node, |kind, mode, name| {
+            if let Some(map) = overflow.as_mut() {
+                *map.entry((kind, mode, name)).or_insert(0) += 1;
+                return;
+            }
+            for entry in &mut small[..small_len] {
+                if entry.0 == kind && entry.1 == mode && entry.2 == name {
+                    entry.3 += 1;
+                    return;
+                }
+            }
+            if small_len < SMALL_CAP {
+                small[small_len] = (kind, mode, name, 1);
+                small_len += 1;
+            } else {
+                let mut map =
+                    FxHashMap::with_capacity_and_hasher(SMALL_CAP * 2, Default::default());
+                for &(k, m, n, c) in &small[..small_len] {
+                    map.insert((k, m, n), c);
+                }
+                *map.entry((kind, mode, name)).or_insert(0) += 1;
+                overflow = Some(map);
+            }
+        });
+
+        if let Some(map) = overflow {
+            for ((kind, mode, name), count) in map {
+                self.push_row(formula_row, name, kind, mode, count);
+            }
+            return true;
+        }
+        if small_len == 0 {
+            return false;
+        }
+        for &(kind, mode, name, count) in &small[..small_len] {
+            self.push_row(formula_row, name, kind, mode, count);
+        }
+        true
+    }
+
+    pub fn merge(&mut self, mut other: RowBuffer) {
+        if other.is_empty() {
+            return;
+        }
+        self.formula_row.extend_from_slice(&other.formula_row);
+        let names = other.name.finish();
+        for index in 0..names.len() {
+            self.name.append_value(names.value(index));
+        }
+        self.kind.extend_from_slice(&other.kind);
+        self.mode.extend_from_slice(&other.mode);
+        self.count.extend_from_slice(&other.count);
     }
 
     fn schema() -> Arc<Schema> {
@@ -307,12 +400,24 @@ impl RowBuffer {
         ]))
     }
 
-    fn into_record_batch(self) -> Result<RecordBatch, Box<dyn std::error::Error>> {
+    fn into_record_batch(mut self) -> Result<RecordBatch, Box<dyn std::error::Error>> {
+        let rows = self.formula_row.len();
         let schema = Self::schema();
         let formula_row: ArrayRef = Arc::new(UInt32Array::from(self.formula_row));
-        let name: ArrayRef = Arc::new(StringArray::from(self.name));
-        let kind: ArrayRef = Arc::new(StringArray::from(self.kind));
-        let mode: ArrayRef = Arc::new(StringArray::from(self.mode));
+        let name: ArrayRef = Arc::new(self.name.finish());
+
+        let mut kind_builder = StringBuilder::with_capacity(rows, rows.saturating_mul(4));
+        for kind in self.kind {
+            kind_builder.append_value(kind.as_str());
+        }
+        let kind: ArrayRef = Arc::new(kind_builder.finish());
+
+        let mut mode_builder = StringBuilder::with_capacity(rows, rows.saturating_mul(4));
+        for mode in self.mode {
+            mode_builder.append_value(mode_str(mode));
+        }
+        let mode: ArrayRef = Arc::new(mode_builder.finish());
+
         let count: ArrayRef = Arc::new(UInt32Array::from(self.count));
         Ok(RecordBatch::try_new(
             schema,
@@ -495,6 +600,9 @@ mod tests {
 
     #[test]
     fn row_buffer_extends_from_counter() {
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::UInt32Type;
+
         let mut counter = FormulaCounter::default();
         counter.bump(Kind::Cmd, ContentMode::Math, "frac");
         counter.bump(Kind::Cmd, ContentMode::Math, "frac");
@@ -504,25 +612,73 @@ mod tests {
         buf.extend_from_counter(42, &counter);
         assert_eq!(buf.len(), 2);
 
-        let frac_row = buf
-            .name
-            .iter()
-            .position(|name| name == "frac")
-            .expect("expected frac row");
-        assert_eq!(buf.formula_row[frac_row], 42);
-        assert_eq!(buf.kind[frac_row], "cmd");
-        assert_eq!(buf.mode[frac_row], "math");
-        assert_eq!(buf.count[frac_row], 2);
+        let batch = buf.into_record_batch().unwrap();
+        let rows = batch.column(0).as_primitive::<UInt32Type>();
+        let names = batch.column(1).as_string::<i32>();
+        let kinds = batch.column(2).as_string::<i32>();
+        let modes = batch.column(3).as_string::<i32>();
+        let counts = batch.column(4).as_primitive::<UInt32Type>();
 
-        let matrix_row = buf
-            .name
-            .iter()
-            .position(|name| name == "matrix")
+        let frac_row = (0..batch.num_rows())
+            .position(|i| names.value(i) == "frac")
+            .expect("expected frac row");
+        assert_eq!(rows.value(frac_row), 42);
+        assert_eq!(kinds.value(frac_row), "cmd");
+        assert_eq!(modes.value(frac_row), "math");
+        assert_eq!(counts.value(frac_row), 2);
+
+        let matrix_row = (0..batch.num_rows())
+            .position(|i| names.value(i) == "matrix")
             .expect("expected matrix row");
-        assert_eq!(buf.formula_row[matrix_row], 42);
-        assert_eq!(buf.kind[matrix_row], "env");
-        assert_eq!(buf.mode[matrix_row], "math");
-        assert_eq!(buf.count[matrix_row], 1);
+        assert_eq!(rows.value(matrix_row), 42);
+        assert_eq!(kinds.value(matrix_row), "env");
+        assert_eq!(modes.value(matrix_row), "math");
+        assert_eq!(counts.value(matrix_row), 1);
+    }
+
+    #[test]
+    fn row_buffer_extend_from_syntax_matches_counter_including_overflow() {
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::UInt32Type;
+        use std::collections::BTreeMap;
+
+        // >16 distinct commands to exercise the small-buffer -> FxHashMap spill path.
+        let src = r"\alpha + \beta + \gamma + \delta + \epsilon + \zeta + \eta + \theta + \iota + \kappa + \lambda + \mu + \nu + \xi + \pi + \rho + \sigma + \tau + \alpha + \frac{a}{b}";
+        let (syntax, diags) = ParseContext::shared().parse_syntax(src, &ParseConfig::default());
+        assert!(diags.is_empty());
+        let syntax = syntax.expect("parsed syntax");
+
+        let mut counter = FormulaCounter::default();
+        count_node(&syntax, &mut counter);
+        let mut from_counter = RowBuffer::new();
+        from_counter.extend_from_counter(9, &counter);
+
+        let mut from_syntax = RowBuffer::new();
+        assert!(from_syntax.extend_from_syntax(9, &syntax));
+
+        let extract = |buf: RowBuffer| {
+            let batch = buf.into_record_batch().unwrap();
+            let rows = batch.column(0).as_primitive::<UInt32Type>();
+            let names = batch.column(1).as_string::<i32>();
+            let kinds = batch.column(2).as_string::<i32>();
+            let modes = batch.column(3).as_string::<i32>();
+            let counts = batch.column(4).as_primitive::<UInt32Type>();
+            let mut out = BTreeMap::new();
+            for i in 0..batch.num_rows() {
+                out.insert(
+                    (
+                        rows.value(i),
+                        names.value(i).to_string(),
+                        kinds.value(i).to_string(),
+                        modes.value(i).to_string(),
+                    ),
+                    counts.value(i),
+                );
+            }
+            out
+        };
+
+        assert_eq!(extract(from_syntax), extract(from_counter));
     }
 
     #[test]

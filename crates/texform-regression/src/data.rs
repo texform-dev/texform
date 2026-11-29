@@ -11,6 +11,7 @@ const LFS_POINTER_PREFIX: &[u8] = b"version https://git-lfs.github.com/spec/v1";
 const FORMULA_ID_COLUMN: &str = "formula_id";
 const FORMULA_COLUMN: &str = "formula";
 const RECORD_BATCH_SIZE: usize = 8_192;
+const INDEXED_SLICE_BATCH_SIZE: usize = 65_536;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormulaRecord {
@@ -244,6 +245,103 @@ where
     }
 
     Ok(total_records)
+}
+
+/// Stream formulas with their 0-based physical row index without allocating per-formula `String`s.
+/// Each callback invocation borrows `(formula_row, formula)` slices directly from the Arrow batch.
+pub fn read_indexed_formula_slices<F>(
+    path: &Path,
+    offset: usize,
+    limit: Option<usize>,
+    mut on_batch: F,
+) -> Result<usize, Box<dyn std::error::Error>>
+where
+    F: FnMut(&[(u32, &str)]) -> Result<(), Box<dyn std::error::Error>>,
+{
+    let file = File::open(path)?;
+    let mut builder =
+        ParquetRecordBatchReaderBuilder::try_new(file)?.with_batch_size(INDEXED_SLICE_BATCH_SIZE);
+
+    let parquet_schema = builder.parquet_schema().clone();
+    if let Some(formula_idx) = parquet_schema
+        .columns()
+        .iter()
+        .position(|col| col.path().parts() == [FORMULA_COLUMN])
+    {
+        builder = builder.with_projection(ProjectionMask::leaves(&parquet_schema, [formula_idx]));
+    }
+
+    let Some(builder) = apply_row_slice(builder, offset, limit)? else {
+        return Ok(0);
+    };
+    let reader = builder.build()?;
+
+    let mut total_records = 0_usize;
+    let mut next_row = offset;
+    for batch in reader {
+        let batch = batch?;
+        let formula_column = batch
+            .column_by_name(FORMULA_COLUMN)
+            .ok_or_else(|| format!("column '{FORMULA_COLUMN}' not found in {}", path.display()))?;
+
+        let batch_rows = batch.num_rows();
+        let last_row = next_row
+            .checked_add(batch_rows)
+            .ok_or("source parquet row index overflow")?;
+        if last_row > u32::MAX as usize + 1 {
+            return Err(format!(
+                "source parquet {} exceeds u32 formula_row capacity ({last_row} rows)",
+                path.display()
+            )
+            .into());
+        }
+
+        let mut records: Vec<(u32, &str)> = Vec::with_capacity(batch_rows);
+        match formula_column.data_type() {
+            DataType::Utf8 => collect_indexed_formula_slices(
+                formula_column.as_string::<i32>(),
+                next_row,
+                &mut records,
+            ),
+            DataType::LargeUtf8 => collect_indexed_formula_slices(
+                formula_column.as_string::<i64>(),
+                next_row,
+                &mut records,
+            ),
+            formula_type => return Err(format!(
+                "column '{FORMULA_COLUMN}' in {} must be Utf8 or LargeUtf8, got {formula_type:?}",
+                path.display()
+            )
+            .into()),
+        }
+        next_row = last_row;
+
+        if !records.is_empty() {
+            total_records += records.len();
+            on_batch(&records)?;
+        }
+    }
+
+    Ok(total_records)
+}
+
+fn collect_indexed_formula_slices<'a, O: OffsetSizeTrait>(
+    formulas: &'a GenericStringArray<O>,
+    base_row: usize,
+    records: &mut Vec<(u32, &'a str)>,
+) {
+    if formulas.null_count() == 0 {
+        for index in 0..formulas.len() {
+            records.push(((base_row + index) as u32, formulas.value(index)));
+        }
+        return;
+    }
+    for index in 0..formulas.len() {
+        if formulas.is_null(index) {
+            continue;
+        }
+        records.push(((base_row + index) as u32, formulas.value(index)));
+    }
 }
 
 fn collect_indexed_formulas<O: OffsetSizeTrait>(

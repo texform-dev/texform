@@ -14,6 +14,8 @@ use crate::lexer::lex_source;
 use crate::parse::cursor::Cursor;
 use crate::parse::diagnostics::finish_diagnostics;
 use crate::parse::parser::TokenParser;
+use crate::parse::tree::promote_to_root;
+use texform_interface::syntax_node::SyntaxNode;
 
 pub use crate::knowledge::default_package_names;
 pub use config::ParseConfig;
@@ -63,4 +65,26 @@ pub(crate) fn parse_with_context_mode(
         document,
         diagnostics,
     }
+}
+
+/// Parse `src` in `mode` directly to a `SyntaxNode` without building a `Document`
+/// arena or span map. Intended for read-only corpus analysis tools.
+pub(crate) fn parse_syntax_with_context_mode(
+    ctx: &ParseContext,
+    src: &str,
+    config: &ParseConfig,
+    mode: ContentMode,
+) -> (Option<SyntaxNode>, Vec<ParseDiagnostic>) {
+    let stream = match lex_source(src) {
+        Ok(stream) => stream,
+        Err(diag) => return (None, vec![diag]),
+    };
+
+    let cursor = Cursor::from_stream(&stream, src.len());
+    let mut parser = TokenParser::new(cursor, src, ctx, config);
+    let output = parser.parse_root(mode).ok();
+    let diagnostics = finish_diagnostics(parser.into_diagnostics());
+    let syntax = output.map(|node| promote_to_root(node.node));
+
+    (syntax, diagnostics)
 }

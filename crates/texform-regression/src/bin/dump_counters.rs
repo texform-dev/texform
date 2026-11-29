@@ -21,11 +21,12 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 use texform_core::parse::{ParseConfig, ParseContext};
 use texform_regression::dump::{
-    CounterFileMetadata, FormulaCounter, ParquetRowWriter, RowBuffer, count_node,
-    parquet_fingerprint, utc_iso8601_now,
+    CounterFileMetadata, ParquetRowWriter, RowBuffer, parquet_fingerprint, utc_iso8601_now,
 };
 use texform_regression::{config, data, output};
 
@@ -68,9 +69,18 @@ struct Args {
     #[arg(long)]
     reuse_chunks: bool,
 
+    /// Maximum number of chunk worker processes to run concurrently.
+    /// Defaults to available CPU parallelism capped at the number of pending chunks.
+    #[arg(long)]
+    jobs: Option<usize>,
+
     /// Internal: run a single chunk and exit. Hidden from public help.
     #[arg(long, hide = true)]
     direct: bool,
+
+    /// Internal worker thread budget (1 runs sequentially without a Rayon pool).
+    #[arg(long, hide = true)]
+    threads: Option<usize>,
 
     /// Internal worker formula offset.
     #[arg(long, default_value_t = 0, hide = true)]
@@ -133,16 +143,23 @@ fn run(args: Args) -> Result<(), String> {
     if args.chunk_size == 0 {
         return Err("--chunk-size must be greater than zero".to_string());
     }
+    if args.jobs == Some(0) {
+        return Err("--jobs must be greater than zero".to_string());
+    }
     if args.offset != 0 {
         return Err("--offset is only supported in internal direct mode".to_string());
     }
     if args.out_path.is_some() {
         return Err("--out-path is only supported in internal direct mode".to_string());
     }
+    if args.threads.is_some() {
+        return Err("--threads is only supported in internal direct mode".to_string());
+    }
 
     let started = Instant::now();
     let texform_commit = output::git_commit_info().commit_dir_name();
     let counted_at = utc_iso8601_now();
+    let mut pending_tasks = Vec::new();
     for entry in &selected {
         let data_path = config::resolve_dataset_file(&datasets_yaml, entry);
         ensure_data_ready(&data_path, &entry.slug)?;
@@ -184,8 +201,8 @@ fn run(args: Args) -> Result<(), String> {
             plan.len(),
         );
 
-        for (chunk, path) in plan.iter().zip(chunk_paths.iter()) {
-            if args.reuse_chunks && readable_parquet(path) {
+        for (chunk, path) in plan.into_iter().zip(chunk_paths) {
+            if args.reuse_chunks && readable_parquet(&path) {
                 eprintln!(
                     "[{}] reusing offset={} limit={} ({})",
                     entry.slug,
@@ -195,16 +212,35 @@ fn run(args: Args) -> Result<(), String> {
                 );
                 continue;
             }
-            run_chunk_process(
-                &datasets_yaml,
-                path,
-                &entry.slug,
+            pending_tasks.push(ChunkTask {
+                slug: entry.slug.clone(),
                 chunk,
-                &texform_commit,
-                &counted_at,
-                &corpus_snapshot,
-            )?;
+                out_path: path,
+                corpus_snapshot: corpus_snapshot.clone(),
+            });
         }
+    }
+
+    if !pending_tasks.is_empty() {
+        let cpus = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        let jobs = args.jobs.unwrap_or(cpus).min(pending_tasks.len()).max(1);
+        let worker_threads = (cpus / jobs).max(1);
+        eprintln!(
+            "running {} chunk(s) with jobs={} threads-per-job={}",
+            pending_tasks.len(),
+            jobs,
+            worker_threads,
+        );
+        run_chunk_tasks(
+            &datasets_yaml,
+            &pending_tasks,
+            &texform_commit,
+            &counted_at,
+            jobs,
+            worker_threads,
+        )?;
     }
 
     if output::git_commit_info().commit_dir_name() != texform_commit {
@@ -226,6 +262,83 @@ fn run(args: Args) -> Result<(), String> {
 struct ChunkSpec {
     offset: usize,
     limit: usize,
+}
+
+struct ChunkTask {
+    slug: String,
+    chunk: ChunkSpec,
+    out_path: PathBuf,
+    corpus_snapshot: String,
+}
+
+fn run_chunk_tasks(
+    datasets_yaml: &Path,
+    tasks: &[ChunkTask],
+    texform_commit: &str,
+    counted_at: &str,
+    jobs: usize,
+    worker_threads: usize,
+) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|error| format!("resolve current exe: {error}"))?;
+    if jobs <= 1 {
+        for task in tasks {
+            run_chunk_process(
+                &exe,
+                datasets_yaml,
+                &task.out_path,
+                &task.slug,
+                &task.chunk,
+                texform_commit,
+                counted_at,
+                &task.corpus_snapshot,
+                worker_threads,
+            )?;
+        }
+        return Ok(());
+    }
+
+    let next_index = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let first_error: Mutex<Option<String>> = Mutex::new(None);
+
+    std::thread::scope(|scope| {
+        for _ in 0..jobs {
+            scope.spawn(|| {
+                loop {
+                    if failed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let idx = next_index.fetch_add(1, Ordering::Relaxed);
+                    let Some(task) = tasks.get(idx) else {
+                        break;
+                    };
+                    if let Err(err) = run_chunk_process(
+                        &exe,
+                        datasets_yaml,
+                        &task.out_path,
+                        &task.slug,
+                        &task.chunk,
+                        texform_commit,
+                        counted_at,
+                        &task.corpus_snapshot,
+                        worker_threads,
+                    ) {
+                        failed.store(true, Ordering::Release);
+                        let mut guard = first_error.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.is_none() {
+                            *guard = Some(err);
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_error.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn chunk_plan(planned_rows: usize, chunk_size: usize) -> Vec<ChunkSpec> {
@@ -339,11 +452,32 @@ fn run_direct(
     let data_path = config::resolve_dataset_file(datasets_yaml, entry);
     ensure_data_ready(&data_path, &entry.slug)?;
 
-    // Warm up the parse context's lazy globals (avoids first-call cost showing
-    // up in the per-chunk timing breakdown).
+    // Warm up the parse context and target-counter lookup globals (avoids first-call
+    // initialization cost showing up in the per-chunk timing breakdown).
     let config = ParseConfig::default();
     let parse_ctx = ParseContext::shared();
-    let _ = parse_ctx.parse("", &config);
+    if let (Some(syntax), _) = parse_ctx.parse_syntax(r"\frac{a}{b}", &config) {
+        let mut warmup = RowBuffer::new();
+        warmup.extend_from_syntax(0, &syntax);
+    }
+
+    let worker_threads = args.threads.unwrap_or_else(|| {
+        std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(0)
+    });
+    let pool = if worker_threads > 1 {
+        Some(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(worker_threads)
+                .build()
+                .map_err(|error| format!("build rayon thread pool: {error}"))?,
+        )
+    } else {
+        None
+    };
 
     let dataset_slug = entry.slug.clone();
     eprintln!(
@@ -353,50 +487,78 @@ fn run_direct(
     );
     let mut writer = ParquetRowWriter::try_new(out_path)
         .map_err(|error| format!("[{}] create {}: {error}", dataset_slug, out_path.display()))?;
-    let mut dataset_buf = RowBuffer::new();
+    let mut dataset_buf = RowBuffer::with_capacity(FLUSH_ROW_THRESHOLD);
     let mut formulas_seen = 0_usize;
     let mut emitted = 0_usize;
     let mut skipped_parse = 0_usize;
     let mut skipped_empty = 0_usize;
 
     let started = Instant::now();
-    data::read_indexed_formula_batches(&data_path, args.offset, args.limit, |records| {
+    data::read_indexed_formula_slices(&data_path, args.offset, args.limit, |records| {
         formulas_seen += records.len();
-        let batch_buf = records
-            .par_iter()
-            .fold(
-                || (RowBuffer::new(), 0_usize, 0_usize, 0_usize),
-                |(mut buf, e, sp, se), record| {
-                    let output = parse_ctx.parse(&record.formula, &config);
-                    if !output.diagnostics.is_empty() {
-                        return (buf, e, sp + 1, se);
-                    }
-                    let Some(parsed) = output.document() else {
-                        return (buf, e, sp + 1, se);
-                    };
-                    let mut counter = FormulaCounter::default();
-                    count_node(&parsed.to_syntax(), &mut counter);
-                    if counter.is_empty() {
-                        return (buf, e, sp, se + 1);
-                    }
-                    buf.extend_from_counter(record.formula_row, &counter);
-                    (buf, e + 1, sp, se)
-                },
-            )
-            .reduce(
-                || (RowBuffer::new(), 0_usize, 0_usize, 0_usize),
-                |(mut a, ea, pa, ema), (b, eb, pb, emb)| {
-                    a.merge(b);
-                    (a, ea + eb, pa + pb, ema + emb)
-                },
-            );
-        emitted += batch_buf.1;
-        skipped_parse += batch_buf.2;
-        skipped_empty += batch_buf.3;
-        dataset_buf.merge(batch_buf.0);
+        if worker_threads == 1 {
+            // Sequential fast path: avoids Rayon thread-pool startup, per-batch barriers,
+            // and RowBuffer merges when the parent process already runs chunks in parallel.
+            for &(formula_row, formula) in records {
+                let (syntax, diagnostics) = parse_ctx.parse_syntax(formula, &config);
+                if !diagnostics.is_empty() {
+                    skipped_parse += 1;
+                    continue;
+                }
+                let Some(syntax) = syntax else {
+                    skipped_parse += 1;
+                    continue;
+                };
+                if dataset_buf.extend_from_syntax(formula_row, &syntax) {
+                    emitted += 1;
+                } else {
+                    skipped_empty += 1;
+                }
+            }
+        } else {
+            let process_parallel = || {
+                records
+                    .par_iter()
+                    .fold(
+                        || (RowBuffer::new(), 0_usize, 0_usize, 0_usize),
+                        |(mut buf, e, sp, se), &(formula_row, formula)| {
+                            let (syntax, diagnostics) = parse_ctx.parse_syntax(formula, &config);
+                            if !diagnostics.is_empty() {
+                                return (buf, e, sp + 1, se);
+                            }
+                            let Some(syntax) = syntax else {
+                                return (buf, e, sp + 1, se);
+                            };
+                            if buf.extend_from_syntax(formula_row, &syntax) {
+                                (buf, e + 1, sp, se)
+                            } else {
+                                (buf, e, sp, se + 1)
+                            }
+                        },
+                    )
+                    .reduce(
+                        || (RowBuffer::new(), 0_usize, 0_usize, 0_usize),
+                        |(mut a, ea, pa, ema), (b, eb, pb, emb)| {
+                            a.merge(b);
+                            (a, ea + eb, pa + pb, ema + emb)
+                        },
+                    )
+            };
+            let batch_buf = match &pool {
+                Some(p) => p.install(process_parallel),
+                None => process_parallel(),
+            };
+            emitted += batch_buf.1;
+            skipped_parse += batch_buf.2;
+            skipped_empty += batch_buf.3;
+            dataset_buf.merge(batch_buf.0);
+        }
 
         if dataset_buf.len() >= FLUSH_ROW_THRESHOLD {
-            let buffer = std::mem::take(&mut dataset_buf);
+            let buffer = std::mem::replace(
+                &mut dataset_buf,
+                RowBuffer::with_capacity(FLUSH_ROW_THRESHOLD),
+            );
             writer.write_buffer(buffer)?;
         }
         Ok(())
@@ -475,7 +637,9 @@ fn readable_parquet(path: &Path) -> bool {
         .is_some()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_chunk_process(
+    exe: &Path,
     datasets_yaml: &Path,
     out_path: &Path,
     slug: &str,
@@ -483,9 +647,9 @@ fn run_chunk_process(
     texform_commit: &str,
     counted_at: &str,
     corpus_snapshot: &str,
+    worker_threads: usize,
 ) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|error| format!("resolve current exe: {error}"))?;
-    let status = Command::new(&exe)
+    let status = Command::new(exe)
         .arg("--direct")
         .arg("--datasets-yaml")
         .arg(datasets_yaml)
@@ -503,6 +667,8 @@ fn run_chunk_process(
         .arg(counted_at)
         .arg("--corpus-snapshot")
         .arg(corpus_snapshot)
+        .arg("--threads")
+        .arg(worker_threads.to_string())
         .status()
         .map_err(|error| format!("run chunk process: {error}"))?;
     if !status.success() {

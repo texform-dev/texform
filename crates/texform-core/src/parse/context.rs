@@ -18,8 +18,9 @@ use crate::knowledge::Catalog;
 pub use crate::knowledge::PackageLoadError;
 use crate::knowledge::default_package_names;
 
-use super::result::ParseResult;
+use super::result::{ParseDiagnostic, ParseResult};
 use crate::parse::ParseConfig;
+use texform_interface::syntax_node::SyntaxNode;
 
 /// A runtime-injectable definition that augments the knowledge base.
 ///
@@ -581,6 +582,16 @@ impl KnowledgeBase {
     #[doc(hidden)]
     pub fn parse(&self, src: &str, config: &ParseConfig) -> ParseResult {
         super::parse_with_context_mode(self, src, config, ContentMode::Math)
+    }
+
+    /// Parse a LaTeX formula directly into a `SyntaxNode` without allocating a `Document`.
+    #[doc(hidden)]
+    pub fn parse_syntax(
+        &self,
+        src: &str,
+        config: &ParseConfig,
+    ) -> (Option<SyntaxNode>, Vec<ParseDiagnostic>) {
+        super::parse_syntax_with_context_mode(self, src, config, ContentMode::Math)
     }
 
     #[doc(hidden)]
