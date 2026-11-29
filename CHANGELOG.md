@@ -3,38 +3,34 @@
 All notable changes to TeXForm are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). A single version number covers the Rust crate ([crates.io](https://crates.io/crates/texform)), the Python package ([PyPI](https://pypi.org/project/texform/)), and the JavaScript package ([npm](https://www.npmjs.com/package/texform)).
+
 ## [0.12.0] - 2026-11-29
 
-### Added
-
-- **Breaking:** Load packages in request order and check consumed rule definitions
-- Add the `upgreek`, `mathtools`, `cancel`, `extpfeil`, and `textcomp` packages
-- **Breaking:** Add `:CS` control-sequence and `:R` real value kinds
-- Expose the default knowledge packages
-- Recognize amsmath and LaTeX kernel commands that MathJax lacks
-- Add `vphantom-drop` rule
-- Add physics matrix alias rules
-- Add `ensuremath-expand` rule
-- Add mathtools environment rewrites
-- Rewrite amsmath and kernel commands that MathJax lacks
+This release broadens TeXForm's LaTeX package coverage for real-world formulas. Five packages (`mathtools`, `upgreek`, `cancel`, `extpfeil`, and `textcomp`) join the default knowledge base, `ams` and `base` recognize amsmath and LaTeX kernel commands that MathJax lacks, and new rewrite rules normalize the added environments and commands; together they cut strict (`reject_unknown`) parse failures across the regression datasets from 1.95% to 1.51%. Packages now load in caller order like LaTeX `\usepackage`, infix commands such as `\over` stop at alignment cells, rows, and `\middle` segments instead of swallowing them, and `normalize` reaches a fixed point in a single call. Caller-ordered package loading and a few API renames are breaking; see **Changed** and **Added**.
 
 ### Changed
 
-- Speed up `counter_dump` parsing, counting, and chunk scheduling
+- **Breaking:** `KnowledgeBase` loads packages in caller request order (`base` first when requested, duplicates kept at their first occurrence), so later incompatible definitions override earlier ones like LaTeX `\usepackage`; previously `physics` always overrode `braket` and `mathtools` always overrode `ams`. `KnowledgeBase::packages()` and `texform serve` `resolved.packages` report the effective order, and rules whose consumed records were overridden are skipped by profiles and rejected when selected explicitly. Appending `"physics"` to `default_packages()` keeps the previous precedence.
+- **Breaking:** Tokenized serialization is renamed to fragmented serialization across all bindings and the CLI (`to_latex_fragments`, `FragmentedLatex`, `texform fragments`), so its units are not confused with model tokens.
+- **Breaking:** `FlattenGroupsConfig` keeps only the `DISABLED` preset constant in Rust.
+- Knowledge-base signatures are aligned with their LaTeX packages. `\DeclareMathOperator` requires a control sequence (`s m:CS m:O`), so `\DeclareMathOperator{diff}{Diff}` is now a parse error, and `\ketbra`, which `braket.sty` does not define, is removed from `braket` and is unknown unless `physics` is loaded. `\shoveleft` and `\shoveright` take an argument (`m` in `ams`, `o:L? m` in `mathtools`), `\scalebox` takes `:R` scale factors, and the optional position of `array`, `darray`, `aligned`, `alignedat`, and `gathered` is read as a name (`o:N`) instead of math content.
+
+### Added
+
+- **Breaking:** ArgSpec adds the `:CS` control-sequence and `:R` unitless-real value kinds (both nullable with `?`) for definition commands such as `\DeclarePairedDelimiter` and decimal parameters such as `\MoveEqLeft[1.5]`. `:CS` reads one control sequence, bare (`\abs`) or braced (`{\abs}`), stores it without command lookup, and serializes it braced; `:R` reads a signed decimal without units or exponents. Argument-value and argspec-kind types gain matching `ControlSequence` and `Real` variants.
+- The `mathtools`, `upgreek`, `cancel`, `extpfeil`, and `textcomp` packages are added and loaded by default in the library and the CLI, which now default to 12 packages (`physics` remains opt-in). Formulas using mathtools environments and paired-delimiter helpers, upright Greek letters, cancellation strokes, extensible arrows, or text-companion symbols parse with structured arguments instead of unknown commands, which changes their parsed trees and normalized output.
+- `texform::default_packages()`, Python `default_packages()`, and JavaScript `defaultPackages()` return the default package list in import order, so callers can extend it, for example with `physics`, without hardcoding a list that drifts across releases.
+- `ams` and `base` recognize amsmath and LaTeX kernel commands that XeTeX accepts but MathJax lacks, and `Authoring` rules rewrite them into forms MathJax renders: capital accents `\Acute`–`\Vec` become `\acute`–`\vec`, math-mode `\dag`/`\ddag` become `\dagger`/`\ddagger`, `\hdots` becomes `\ldots`, `\thickspace` becomes `\;`, math-mode `\/` is dropped, and `\displaylimits` is dropped where it restates the default limit placement (after integrals only under `Equiv`).
+- New `mathtools` rules normalize its environments: `matrix*` with omitted or `[c]` alignment becomes `matrix` (`Authoring`), `pmatrix*`–`Vmatrix*` and `psmallmatrix`–`Vsmallmatrix` become `\left…\right` fences around `matrix*` and `smallmatrix` (`Corpus`), and `dcases`/`drcases` become `cases`/`rcases` (`Equiv`).
+- `base/ensuremath-expand` (`Authoring`) splices math-mode `\ensuremath{…}` inline without adding a group, as LaTeX does (`x^\ensuremath{ab}` becomes `x^{a}b`), and turns text-mode `\ensuremath` into inline math; `base/vphantom-drop` (`Equiv`) drops math-mode `\vphantom`; and `physics` `Authoring` aliases rewrite `\matrixquantity`, `\smallmatrixquantity`, and `\xmatrix` to `\mqty`, `\smqty`, and `\xmat`.
 
 ### Fixed
 
-- End infix scope at alignment and `\middle` boundaries
-- Accept empty entries in key-value arguments
-- Stop skipping row-break spaces in darray
-- Align `ams` shove commands and drop `braket` `ketbra`
-- Parse environment positions as names
-- Preserve text mode in environment bodies and hoist text sizes
-- Keep declarative-only units enclosed at list ends
-- Enforce scope boundaries and one-pass convergence in LowerAttributes
-- Iterate `FlattenGroups` to a local fixed point
-- Converge boundary separation inside the engine loop
-- Skip separators for brackets no scalar slot can close
+- Infix commands such as `\over` and `\atop` now end at the boundaries of their math list: `&` and `\cr`, `\\` and row-start `\hline`/`\hdashline` in environment bodies and command arguments, and `\middle` inside `\left…\right`. Previously `\begin{matrix} a \over b & c \end{matrix}` normalized to `\frac{a}{b & c}`, and inputs with one infix per cell or segment, such as `a \over b & c \over d` or `\left( a \middle| b \over c \right)`, failed with `AmbiguousInfix`. Scripts directly after known `\middle`, `\hline`, or `\hdashline` now attach to an empty base (`{}`).
+- `LowerAttributes` ends declarative scopes at `\middle` and carries a math font across infix operands: `\left( \bf a \middle| b \right)` becomes `\left( \mathbf{a} \middle| b \right)` instead of `\mathbf{a \middle| b}`, and `{\rm a \over b}` becomes `\frac{\mathrm{a}}{\mathrm{b}}` instead of dropping the font from the denominator. Declarations that cross a break with an uncertain scope, such as `\\` in a command argument, `\newline` in an alignment, or an active `|` in `braket`'s `\Braket` and `\Set`, are kept in source form.
+- `FlattenGroups`, `LowerAttributes`, and boundary separation now converge within one `normalize` call, so normalizing the output again no longer changes it. With `physics`, `{\var}{x}` previously normalized to `{ \var } x` under `Corpus` and to `\var x` only on a second run.
+- Key-value (`:K`) arguments skip empty entries such as trailing commas (`\mathtoolsset{prescript-sup-format=\mathit,}`), matching LaTeX key-value parsers.
+- `darray` no longer skips whitespace between `\\` and `[…]`, matching MathJax and KaTeX.
 
 ## [0.11.0] - 2026-11-23
 
