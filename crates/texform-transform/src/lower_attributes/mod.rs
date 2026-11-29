@@ -470,8 +470,8 @@ struct Pass<'a> {
     recorder: &'a mut ReportRecorder,
     edges_buf: Vec<(NodeId, Slot)>,
     changed: bool,
-    /// The pass emitted a shape that the next pass may still normalize (see
-    /// [`run_misplaced`]), so `run` repeats it.
+    /// The pass emitted a shape that the next pass may still normalize, so
+    /// `run` repeats it.
     unsettled: bool,
 }
 
@@ -632,9 +632,6 @@ struct ListEdges {
     /// For a right infix operand, the font set at the end of the left
     /// operand, which acts as a declarative opening the list.
     lead: Option<AttrValue>,
-    /// More content follows the list in its TeX group, so a declarative
-    /// spliced to its end would reach that content.
-    content_follows: bool,
 }
 
 impl ListEdges {
@@ -870,42 +867,11 @@ fn canonicalize_content_slots(
         };
         let edges = ListEdges {
             env: matches!(slot, Slot::EnvBody).then_some(parent),
-            content_follows: !slot_is_scope(ast, parent, slot, parent_mode, child_mode),
             ..ListEdges::default()
         };
         process_slot(ast, child, child_inherited, child_mode, cx, edges, pass);
     }
     pass.edges_buf.truncate(base);
-}
-
-/// Whether the content of `parent`'s `slot` is a TeX group of its own, so a
-/// declarative spliced to the end of it cannot reach content after `parent`.
-///
-/// Script and environment-body content, a mode switch (which boxes its
-/// content), a prefix wrapper's argument, and the arguments of the verified
-/// inheritance whitelist are groups. Any other command may expand its argument
-/// in place: in math mode `\ensuremath{...}` is `\@firstofone`, and Rewrite
-/// inlines it.
-fn slot_is_scope(
-    ast: &Ast,
-    parent: NodeId,
-    slot: Slot,
-    parent_mode: ContentMode,
-    child_mode: ContentMode,
-) -> bool {
-    if !matches!(slot, Slot::Argument(_)) {
-        return true;
-    }
-    if child_mode != parent_mode || lookup_prefix_at(ast, parent, child_mode).is_some() {
-        return true;
-    }
-    match ast.node(parent) {
-        Node::Command { name, args, .. } => match child_mode {
-            ContentMode::Math => command_inherits_math_font(name, args),
-            ContentMode::Text => command_inherits_text_attributes(name),
-        },
-        _ => false,
-    }
 }
 
 /// Normalize both operands of `infix`, which sits in a list with context `cx`
@@ -974,9 +940,7 @@ fn operand_end_font(ast: &Ast, operand: NodeId, start: Option<AttrValue>) -> Opt
 /// Normalize `child`, the content of a slot, under `base`.
 ///
 /// An implicit group in an argument, environment body, or infix operand slot
-/// is the slot's own list; any other content is a one-node list. The content
-/// of a slot that is not a group of its own (see [`slot_is_scope`]) is
-/// followed by more content.
+/// is the slot's own list; any other content is a one-node list.
 fn process_slot(
     ast: &mut Ast,
     child: NodeId,
@@ -1129,14 +1093,7 @@ fn process_container(
         }
         Plan::Rebuild => {
             let detached = ast.detach_children_range(container, 0..children.len());
-            let edges = ListEdges {
-                // A brace group bounds its own content: a declarative spliced
-                // to its top level would make it a source unit on the next
-                // pass.
-                content_follows: is_brace_group(ast, container),
-                ..ListEdges::default()
-            };
-            let rebuilt = rebuild_list(ast, detached, base, mode, cx, edges, pass);
+            let rebuilt = rebuild_list(ast, detached, base, mode, cx, ListEdges::default(), pass);
             if rebuilt != children {
                 pass.mark_changed();
             }
@@ -1261,8 +1218,7 @@ fn rebuild_list(
         let classes = Some(&classes[range]);
         let (items, final_state) = collect(ast, segment, classes, state, mode, cx, env, pass);
         record_trailing_empty_segment(&items, final_state, state, mode, pass);
-        let content_follows = edges.content_follows;
-        out.extend(emit_items(ast, items, base, mode, content_follows, pass));
+        out.extend(emit_items(ast, items, base, mode, pass));
         out.extend(next);
         segment_start = index + 1;
         state = base;
@@ -1286,9 +1242,6 @@ struct Leaf {
     /// An uncertain boundary or math whitespace: emitted in place, never inside
     /// a new wrapper.
     barrier: bool,
-    /// A unit kept enclosed by [`flatten`], emitted against its own outer
-    /// state.
-    enclosed: bool,
 }
 
 impl Leaf {
@@ -1298,7 +1251,6 @@ impl Leaf {
             state,
             covered,
             barrier: false,
-            enclosed: false,
         }
     }
 }
@@ -1350,14 +1302,6 @@ fn exposes_leak(items: &[Item], reference: AttributeState, mode: ContentMode) ->
 
 fn is_empty_brace_group(ast: &Ast, node: NodeId) -> bool {
     is_brace_group(ast, node) && ast.children(node).is_empty()
-}
-
-/// Whether `items` hold content that survives emission.
-fn has_content(items: &[Item]) -> bool {
-    items.iter().any(|item| match item {
-        Item::Leaf(_) => true,
-        Item::Unit(unit) => has_content(&unit.items),
-    })
 }
 
 #[derive(Debug)]
@@ -1797,65 +1741,57 @@ fn emit_items(
     items: Vec<Item>,
     base: AttributeState,
     mode: ContentMode,
-    content_follows: bool,
     pass: &mut Pass<'_>,
 ) -> Vec<NodeId> {
     let mut leaves = Vec::with_capacity(items.len());
-    flatten(ast, items, content_follows, mode, pass, &mut leaves);
+    flatten(ast, items, mode, pass, &mut leaves);
     emit(ast, leaves, base, mode, pass)
 }
 
 /// Decide outside-in which units are spliced into the enclosing list.
 ///
-/// `content_follows` tells whether the enclosing list has items after `items`. A unit
-/// is spliced unless something follows it and a value without a prefix form
-/// inside it differs from the state before it: such a value can only be
-/// emitted as a declarative, which would leak onto what follows. A unit that
-/// stays is emitted on its own; a single resulting wrapper replaces it
-/// (`x{\rm\Large a}y` becomes `x\mathrm{\Large a}y`), and anything else is
-/// enclosed in an explicit group (`{\Large a}`).
+/// A unit is spliced unless a value without a prefix form inside it differs
+/// from the state before it: such a value can only be emitted as a declarative,
+/// which would escape the unit's brace scope and can alter spacing even at the
+/// end of a list. A unit that stays is emitted on its own; a single resulting
+/// wrapper replaces it (`x{\rm\Large a}y` becomes `x\mathrm{\Large a}y`), and
+/// anything else is enclosed in an explicit group (`{\Large a}`).
 fn flatten(
     ast: &mut Ast,
     items: Vec<Item>,
-    content_follows: bool,
     mode: ContentMode,
     pass: &mut Pass<'_>,
     out: &mut Vec<Leaf>,
 ) {
-    // Units emptied by lowering do not count as later content.
-    let mut rest_has_content: Vec<bool> = Vec::with_capacity(items.len());
-    let mut any = content_follows;
-    for item in items.iter().rev() {
-        rest_has_content.push(any);
-        any |= has_content(std::slice::from_ref(item));
-    }
-    rest_has_content.reverse();
-    for (item, later) in items.into_iter().zip(rest_has_content) {
+    for item in items {
         match item {
             Item::Leaf(leaf) => out.push(leaf),
             Item::Unit(unit) => {
-                if !later || !unit.leaks {
-                    flatten(ast, unit.items, later, mode, pass, out);
+                if !unit.leaks {
+                    flatten(ast, unit.items, mode, pass, out);
                     continue;
                 }
                 let outer = unit.outer;
-                let mut nodes = emit_items(ast, unit.items, outer, mode, false, pass);
-                let node = match nodes.as_slice() {
-                    [] => continue,
-                    [only] if is_same_mode_prefix(ast, *only, mode) => *only,
-                    _ => {
-                        nodes.shrink_to_fit();
-                        ast.new_node(Node::Group {
-                            children: nodes,
-                            kind: GroupKind::Explicit,
-                            mode,
-                        })
+                let mut nodes = emit_items(ast, unit.items, outer, mode, pass);
+                if nodes.is_empty() {
+                    continue;
+                }
+                if nodes
+                    .iter()
+                    .any(|&node| lookup_declarative_at(ast, node, mode).is_some())
+                {
+                    nodes.shrink_to_fit();
+                    let group = ast.new_node(Node::Group {
+                        children: nodes,
+                        kind: GroupKind::Explicit,
+                        mode,
+                    });
+                    out.push(Leaf::new(group, outer, covered_axes(ast, group, mode)));
+                } else {
+                    for node in nodes {
+                        out.push(Leaf::new(node, outer, covered_axes(ast, node, mode)));
                     }
-                };
-                out.push(Leaf {
-                    enclosed: true,
-                    ..Leaf::new(node, outer, covered_axes(ast, node, mode))
-                });
+                }
             }
         }
     }
@@ -2009,7 +1945,7 @@ fn emit_runs(
             out.last(),
             pass,
         );
-        if run_misplaced(run, form, value, *established, attr) {
+        if matches!(form, RunForm::Bare) && value != established.get(attr) {
             pass.unsettled = true;
         }
         // A declarative that the rest of the list shares is emitted once before
@@ -2044,8 +1980,9 @@ fn emit_runs(
                 );
                 // The next pass reads a wrapper that declares a value inside as
                 // a leaking unit, kept enclosed under the state before it,
-                // which may regroup the runs around it.
-                if more
+                // which may regroup the runs around it (or hoist a text size
+                // outside an inner prefix axis).
+                if (more || mode == ContentMode::Text)
                     && children
                         .iter()
                         .any(|&child| lookup_declarative_at(ast, child, mode).is_some())
@@ -2055,27 +1992,6 @@ fn emit_runs(
                 push_wrapper(ast, prefix, children, set, mode, pass, out);
             }
         }
-    }
-}
-
-/// Whether the run places leaves where the next pass reads them differently.
-///
-/// A covered run left bare under another value was normalized inside against
-/// its own value, so inner wrappers may restate the value in effect
-/// (`\mathbf{a \over \rm \mathbf{b}}`). An enclosed unit closing a new
-/// wrapper has nothing after it inside that wrapper, so the next pass may
-/// splice it.
-fn run_misplaced(
-    run: &[Leaf],
-    form: RunForm,
-    value: Option<AttrValue>,
-    established: AttributeState,
-    attr: Attr,
-) -> bool {
-    match form {
-        RunForm::Bare => value != established.get(attr),
-        RunForm::Declarative(..) => false,
-        RunForm::Wrapped(..) => run.last().is_some_and(|leaf| leaf.enclosed),
     }
 }
 

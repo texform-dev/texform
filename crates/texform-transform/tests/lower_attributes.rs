@@ -352,13 +352,7 @@ const SCOPE_CASES: &[ScopeCase] = &[
     kept(r"\text{{\cal x} y}", "cal", 'x', 'y'),
     kept(r"\text{{\mit x} y}", "mit", 'x', 'y'),
     kept(r"\text{{\oldstyle 1}2}", "oldstyle", '1', '2'),
-    normalized(
-        r"{\scriptstyle {\large x}} y",
-        r"{\scriptstyle \large x} y",
-        "scriptstyle",
-        'x',
-        'y',
-    ),
+    kept(r"{\scriptstyle {\large x}} y", "scriptstyle", 'x', 'y'),
     kept(r"{\scriptstyle x}{\large y}z", "scriptstyle", 'x', 'z'),
     normalized(
         r"\mathbf{\scriptstyle x}y",
@@ -1703,9 +1697,10 @@ fn trailing_units_stay_local_in_arguments_that_are_not_groups() {
         lower_only(packages, source),
         canonical(packages, r"(\ensuremath{{\textstyle \int}} \partial f)")
     );
-    // Arguments of the verified whitelist are groups, so the unit is spliced.
+    // A trailing unit carrying a declarative-only attribute stays enclosed in
+    // every argument slot so it neither leaks nor alters surrounding spacing.
     assert_eq!(
         lower_only(packages, r"\sqrt{{\Large a}}b"),
-        canonical(packages, r"\sqrt{\Large a}b")
+        canonical(packages, r"\sqrt{{\Large a}}b")
     );
 }
