@@ -320,8 +320,12 @@ fn lowering_output_is_a_fixed_point_after_reparsing() {
         // An explicit group filling an argument after FlattenGroups.
         r"\sqrt{{b {\Large a}}}",
         r"\textbf{{{\bf x}}}",
-        // Text size declared after leading whitespace before a text wrapper.
+        // Text size declared after leading whitespace or before nested text
+        // wrappers.
         r"\mbox{ \tiny{\it DN}}",
+        r"\mbox{\scriptsize\rm\bf Z}",
+        r"\mbox{\tiny\it\texttt{f}}",
+        r"\mbox{\rm {\tiny F}}",
     ];
     let mut inputs = phase_cases::combinations();
     inputs.extend(cases.map(String::from));

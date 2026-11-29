@@ -526,10 +526,15 @@ fn content_slot_mode(ast: &Ast, parent: NodeId, slot: Slot) -> Option<ContentMod
             .as_ref()
             .and_then(|arg| arg.value.content())
             .map(|(_, mode)| mode),
+        Slot::EnvBody => match ast.node(parent) {
+            Node::Environment { body, .. } => {
+                ast.node(*body).content_mode().or(Some(ContentMode::Math))
+            }
+            _ => Some(ContentMode::Math),
+        },
         Slot::ScriptBase
         | Slot::ScriptSub
         | Slot::ScriptSup
-        | Slot::EnvBody
         | Slot::InfixLeft
         | Slot::InfixRight => Some(ContentMode::Math),
     }
@@ -1949,10 +1954,11 @@ fn emit_runs(
             pass.unsettled = true;
         }
         // A declarative that the rest of the list shares is emitted once before
-        // the run, unless the run is a single trailing wrapper, which keeps it
-        // inside (`\mathrm{\Large a}`).
+        // the run, unless the run is a single trailing math wrapper, which
+        // keeps it inside (`\mathrm{\Large a}`). Text size always sits outside
+        // text wrappers (`\scriptsize\textrm{\textbf{Z}}`).
         let more = leaves[end..].iter().any(|leaf| !leaf.barrier);
-        if hoist && (more || !matches!(form, RunForm::Wrapped(..))) {
+        if hoist && (more || mode == ContentMode::Text || !matches!(form, RunForm::Wrapped(..))) {
             emit_declaratives(ast, &first, suffix, established, mode, pass, out);
         }
         match form {
@@ -1978,18 +1984,7 @@ fn emit_runs(
                     pass,
                     &mut children,
                 );
-                // The next pass reads a wrapper that declares a value inside as
-                // a leaking unit, kept enclosed under the state before it,
-                // which may regroup the runs around it (or hoist a text size
-                // outside an inner prefix axis).
-                if (more || mode == ContentMode::Text)
-                    && children
-                        .iter()
-                        .any(|&child| lookup_declarative_at(ast, child, mode).is_some())
-                {
-                    pass.unsettled = true;
-                }
-                push_wrapper(ast, prefix, children, set, mode, pass, out);
+                push_wrapper(ast, prefix, children, set, mode, more, pass, out);
             }
         }
     }
@@ -2073,12 +2068,14 @@ fn emit_declaratives(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_wrapper(
     ast: &mut Ast,
     prefix: CommandRef,
     children: Vec<NodeId>,
     set: AttributeSet,
     mode: ContentMode,
+    more: bool,
     pass: &mut Pass<'_>,
     out: &mut Vec<NodeId>,
 ) {
@@ -2086,9 +2083,30 @@ fn push_wrapper(
     let structured = matches!(children[..], [group] if is_brace_group(ast, group)
         && ast.node(group).content_mode() == Some(mode)
         && group_structures_wrapper_body(ast, group));
-    // A kept group that declares a value is a unit closing the wrapper, which
-    // the next pass may splice into it.
-    if structured && has_direct_declarative_marker(ast, children[0], mode) {
+    // A kept group that declares a value is a unit closing the wrapper, and a
+    // wrapper whose body (after absorbing a lone brace group) declares a value
+    // directly is read on the next pass as a leaking unit (or hoists a text
+    // size outside the wrapper).
+    let body_nodes: &[NodeId] = match children[..] {
+        [group]
+            if matches!(
+                ast.node(group),
+                Node::Group {
+                    kind: GroupKind::Implicit,
+                    ..
+                }
+            ) =>
+        {
+            ast.children(group)
+        }
+        _ => &children,
+    };
+    if (structured && has_direct_declarative_marker(ast, children[0], mode))
+        || ((more || mode == ContentMode::Text)
+            && body_nodes
+                .iter()
+                .any(|&child| lookup_declarative_at(ast, child, mode).is_some()))
+    {
         pass.unsettled = true;
     }
     let body = match children[..] {

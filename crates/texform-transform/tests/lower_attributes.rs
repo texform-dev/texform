@@ -1704,3 +1704,28 @@ fn trailing_units_stay_local_in_arguments_that_are_not_groups() {
         canonical(packages, r"\sqrt{{\Large a}}b")
     );
 }
+
+#[test]
+fn text_mode_environment_bodies_stay_in_text_mode() {
+    let packages = &["base", "ams", "textmacros"];
+    // Unknown environments inside text wrappers have text-mode bodies: font
+    // declaratives lower to text prefixes and whitespace is not split as math.
+    for_each_profile(
+        r"\mbox{\begin{center}\bf Normal ordering\end{center}}",
+        packages,
+        &canonical(
+            packages,
+            r"\mbox{\begin{center}\textbf{Normal ordering}\end{center}}",
+        ),
+        |_, _| {},
+    );
+    for_each_profile(
+        r"\mbox{\begin{tikzpicture} \draw (0,0) node{$a$}; \end{tikzpicture}}",
+        packages,
+        &canonical(
+            packages,
+            r"\mbox{\begin{tikzpicture} \draw (0,0) node{$a$}; \end{tikzpicture}}",
+        ),
+        |_, _| {},
+    );
+}
