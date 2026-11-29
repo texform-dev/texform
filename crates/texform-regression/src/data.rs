@@ -18,6 +18,12 @@ pub struct FormulaRecord {
     pub formula: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedFormula {
+    pub formula_row: u32,
+    pub formula: String,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum DataFileStatus {
     Ready,
@@ -45,6 +51,47 @@ pub fn formula_row_count(path: &Path) -> Result<usize, Box<dyn std::error::Error
     let file = File::open(path)?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
     Ok(builder.metadata().file_metadata().num_rows() as usize)
+}
+
+fn apply_row_slice(
+    mut builder: ParquetRecordBatchReaderBuilder<File>,
+    offset: usize,
+    limit: Option<usize>,
+) -> Result<Option<ParquetRecordBatchReaderBuilder<File>>, Box<dyn std::error::Error>> {
+    // Narrow to the row groups overlapping [offset, offset + limit) so large chunked
+    // scans stay O(chunk) instead of decoding every preceding row group.
+    let end_exclusive = limit.map(|l| offset.saturating_add(l));
+    if end_exclusive == Some(offset) {
+        return Ok(None);
+    }
+    let metadata = builder.metadata().clone();
+    let mut skipped_rows = 0_usize;
+    let mut cursor = 0_usize;
+    let mut row_groups = Vec::new();
+    for (idx, rg) in metadata.row_groups().iter().enumerate() {
+        let rg_rows = usize::try_from(rg.num_rows())?;
+        let rg_end = cursor.saturating_add(rg_rows);
+        if rg_end <= offset {
+            skipped_rows = rg_end;
+        } else if end_exclusive.is_none_or(|end| cursor < end) {
+            row_groups.push(idx);
+        } else {
+            break;
+        }
+        cursor = rg_end;
+    }
+    if row_groups.is_empty() {
+        return Ok(None);
+    }
+    builder = builder.with_row_groups(row_groups);
+    let local_offset = offset - skipped_rows;
+    if local_offset > 0 {
+        builder = builder.with_offset(local_offset);
+    }
+    if let Some(limit) = limit {
+        builder = builder.with_limit(limit);
+    }
+    Ok(Some(builder))
 }
 
 pub fn read_formula_record_batches<F>(
@@ -77,39 +124,9 @@ where
         ));
     }
 
-    // Narrow to the row groups overlapping [offset, offset + limit) so large chunked
-    // scans stay O(chunk) instead of decoding every preceding row group.
-    let end_exclusive = limit.map(|l| offset.saturating_add(l));
-    if end_exclusive == Some(offset) {
+    let Some(builder) = apply_row_slice(builder, offset, limit)? else {
         return Ok(0);
-    }
-    let metadata = builder.metadata().clone();
-    let mut skipped_rows = 0_usize;
-    let mut cursor = 0_usize;
-    let mut row_groups = Vec::new();
-    for (idx, rg) in metadata.row_groups().iter().enumerate() {
-        let rg_rows = usize::try_from(rg.num_rows())?;
-        let rg_end = cursor.saturating_add(rg_rows);
-        if rg_end <= offset {
-            skipped_rows = rg_end;
-        } else if end_exclusive.is_none_or(|end| cursor < end) {
-            row_groups.push(idx);
-        } else {
-            break;
-        }
-        cursor = rg_end;
-    }
-    if row_groups.is_empty() {
-        return Ok(0);
-    }
-    builder = builder.with_row_groups(row_groups);
-    let local_offset = offset - skipped_rows;
-    if local_offset > 0 {
-        builder = builder.with_offset(local_offset);
-    }
-    if let Some(limit) = limit {
-        builder = builder.with_limit(limit);
-    }
+    };
     let reader = builder.build()?;
 
     let mut total_records = 0_usize;
@@ -153,6 +170,96 @@ where
     }
 
     Ok(total_records)
+}
+
+/// Stream formulas with their 0-based physical row index in the source parquet.
+/// Projects only the `formula` column so counter dumps avoid decoding unused ID strings.
+pub fn read_indexed_formula_batches<F>(
+    path: &Path,
+    offset: usize,
+    limit: Option<usize>,
+    mut on_batch: F,
+) -> Result<usize, Box<dyn std::error::Error>>
+where
+    F: FnMut(Vec<IndexedFormula>) -> Result<(), Box<dyn std::error::Error>>,
+{
+    let file = File::open(path)?;
+    let mut builder =
+        ParquetRecordBatchReaderBuilder::try_new(file)?.with_batch_size(RECORD_BATCH_SIZE);
+
+    let parquet_schema = builder.parquet_schema().clone();
+    if let Some(formula_idx) = parquet_schema
+        .columns()
+        .iter()
+        .position(|col| col.path().parts() == [FORMULA_COLUMN])
+    {
+        builder = builder.with_projection(ProjectionMask::leaves(&parquet_schema, [formula_idx]));
+    }
+
+    let Some(builder) = apply_row_slice(builder, offset, limit)? else {
+        return Ok(0);
+    };
+    let reader = builder.build()?;
+
+    let mut total_records = 0_usize;
+    let mut next_row = offset;
+    for batch in reader {
+        let batch = batch?;
+        let formula_column = batch
+            .column_by_name(FORMULA_COLUMN)
+            .ok_or_else(|| format!("column '{FORMULA_COLUMN}' not found in {}", path.display()))?;
+
+        let batch_rows = batch.num_rows();
+        let last_row = next_row
+            .checked_add(batch_rows)
+            .ok_or("source parquet row index overflow")?;
+        if last_row > u32::MAX as usize + 1 {
+            return Err(format!(
+                "source parquet {} exceeds u32 formula_row capacity ({last_row} rows)",
+                path.display()
+            )
+            .into());
+        }
+
+        let mut records = Vec::with_capacity(batch_rows);
+        match formula_column.data_type() {
+            DataType::Utf8 => {
+                collect_indexed_formulas(formula_column.as_string::<i32>(), next_row, &mut records)
+            }
+            DataType::LargeUtf8 => {
+                collect_indexed_formulas(formula_column.as_string::<i64>(), next_row, &mut records)
+            }
+            formula_type => return Err(format!(
+                "column '{FORMULA_COLUMN}' in {} must be Utf8 or LargeUtf8, got {formula_type:?}",
+                path.display()
+            )
+            .into()),
+        }
+        next_row = last_row;
+
+        if !records.is_empty() {
+            total_records += records.len();
+            on_batch(records)?;
+        }
+    }
+
+    Ok(total_records)
+}
+
+fn collect_indexed_formulas<O: OffsetSizeTrait>(
+    formulas: &GenericStringArray<O>,
+    base_row: usize,
+    records: &mut Vec<IndexedFormula>,
+) {
+    for index in 0..formulas.len() {
+        if formulas.is_null(index) {
+            continue;
+        }
+        records.push(IndexedFormula {
+            formula_row: (base_row + index) as u32,
+            formula: formulas.value(index).to_string(),
+        });
+    }
 }
 
 fn collect_records<O: OffsetSizeTrait>(
@@ -239,5 +346,22 @@ mod tests {
         .unwrap();
         assert_eq!(past_count, 0);
         assert!(past_end.is_empty());
+
+        let mut indexed = Vec::new();
+        let indexed_count = read_indexed_formula_batches(tmp.path(), 5, Some(5), |batch| {
+            indexed.extend(batch);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(indexed_count, 5);
+        assert_eq!(
+            indexed,
+            (5..10)
+                .map(|i| IndexedFormula {
+                    formula_row: i as u32,
+                    formula: format!("x_{i}"),
+                })
+                .collect::<Vec<_>>()
+        );
     }
 }

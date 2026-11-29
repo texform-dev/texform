@@ -23,8 +23,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 use texform_core::parse::{ParseConfig, ParseContext};
-use texform_regression::dump::{FormulaCounter, ParquetRowWriter, RowBuffer, count_node};
-use texform_regression::{config, data};
+use texform_regression::dump::{
+    CounterFileMetadata, FormulaCounter, ParquetRowWriter, RowBuffer, count_node,
+    parquet_fingerprint, utc_iso8601_now,
+};
+use texform_regression::{config, data, output};
 
 const FLUSH_ROW_THRESHOLD: usize = 250_000;
 const DEFAULT_CHUNK_SIZE: usize = 1_000_000;
@@ -76,6 +79,18 @@ struct Args {
     /// Internal worker output parquet path.
     #[arg(long, hide = true)]
     out_path: Option<PathBuf>,
+
+    /// Internal worker provenance: git commit (with `-dirty` suffix if modified).
+    #[arg(long, hide = true)]
+    texform_commit: Option<String>,
+
+    /// Internal worker provenance: UTC ISO-8601 timestamp.
+    #[arg(long, hide = true)]
+    counted_at: Option<String>,
+
+    /// Internal worker provenance: source corpus Parquet footer fingerprint.
+    #[arg(long, hide = true)]
+    corpus_snapshot: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -126,9 +141,13 @@ fn run(args: Args) -> Result<(), String> {
     }
 
     let started = Instant::now();
+    let texform_commit = output::git_commit_info().commit_dir_name();
+    let counted_at = utc_iso8601_now();
     for entry in &selected {
         let data_path = config::resolve_dataset_file(&datasets_yaml, entry);
         ensure_data_ready(&data_path, &entry.slug)?;
+        let corpus_snapshot = parquet_fingerprint(&data_path)
+            .map_err(|error| format!("[{}] fingerprint corpus: {error}", entry.slug))?;
 
         let total_rows = parquet_row_count(&data_path)
             .map_err(|error| format!("[{}] inspect parquet: {error}", entry.slug))?;
@@ -176,13 +195,29 @@ fn run(args: Args) -> Result<(), String> {
                 );
                 continue;
             }
-            run_chunk_process(&datasets_yaml, path, &entry.slug, chunk)?;
+            run_chunk_process(
+                &datasets_yaml,
+                path,
+                &entry.slug,
+                chunk,
+                &texform_commit,
+                &counted_at,
+                &corpus_snapshot,
+            )?;
         }
     }
 
+    if output::git_commit_info().commit_dir_name() != texform_commit {
+        return Err(
+            "texform repository state changed during counter dump; rerun on a stable checkout"
+                .to_string(),
+        );
+    }
+
     eprintln!(
-        "chunked dump done in {:.1}s",
-        started.elapsed().as_secs_f64()
+        "chunked dump done in {:.1}s (commit={})",
+        started.elapsed().as_secs_f64(),
+        texform_commit,
     );
     Ok(())
 }
@@ -325,7 +360,7 @@ fn run_direct(
     let mut skipped_empty = 0_usize;
 
     let started = Instant::now();
-    data::read_formula_record_batches(&data_path, args.offset, args.limit, |records| {
+    data::read_indexed_formula_batches(&data_path, args.offset, args.limit, |records| {
         formulas_seen += records.len();
         let batch_buf = records
             .par_iter()
@@ -344,7 +379,7 @@ fn run_direct(
                     if counter.is_empty() {
                         return (buf, e, sp, se + 1);
                     }
-                    buf.extend_from_counter(&dataset_slug, &record.formula_id, &counter);
+                    buf.extend_from_counter(record.formula_row, &counter);
                     (buf, e + 1, sp, se)
                 },
             )
@@ -373,8 +408,29 @@ fn run_direct(
             .write_buffer(std::mem::take(&mut dataset_buf))
             .map_err(|error| format!("[{}] write parquet: {error}", dataset_slug))?;
     }
+    let texform_commit = args
+        .texform_commit
+        .clone()
+        .unwrap_or_else(|| output::git_commit_info().commit_dir_name());
+    let counted_at = args.counted_at.clone().unwrap_or_else(utc_iso8601_now);
+    let corpus_snapshot = match &args.corpus_snapshot {
+        Some(snapshot) => snapshot.clone(),
+        None => parquet_fingerprint(&data_path)
+            .map_err(|error| format!("[{}] fingerprint corpus: {error}", entry.slug))?,
+    };
+    let metadata = CounterFileMetadata {
+        dataset: dataset_slug.clone(),
+        emitted_formulas: emitted,
+        scanned_formulas: formulas_seen,
+        skipped_parse,
+        skipped_empty,
+        row_offset: args.offset,
+        texform_commit,
+        counted_at,
+        corpus_snapshot,
+    };
     let counter_rows = writer
-        .finish()
+        .finish(&metadata)
         .map_err(|error| format!("[{}] finish parquet: {error}", dataset_slug))?;
 
     eprintln!(
@@ -424,6 +480,9 @@ fn run_chunk_process(
     out_path: &Path,
     slug: &str,
     chunk: &ChunkSpec,
+    texform_commit: &str,
+    counted_at: &str,
+    corpus_snapshot: &str,
 ) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|error| format!("resolve current exe: {error}"))?;
     let status = Command::new(&exe)
@@ -438,6 +497,12 @@ fn run_chunk_process(
         .arg(chunk.limit.to_string())
         .arg("--out-path")
         .arg(out_path)
+        .arg("--texform-commit")
+        .arg(texform_commit)
+        .arg("--counted-at")
+        .arg(counted_at)
+        .arg("--corpus-snapshot")
+        .arg(corpus_snapshot)
         .status()
         .map_err(|error| format!("run chunk process: {error}"))?;
     if !status.success() {

@@ -97,7 +97,7 @@ A run prints the number of complete and incomplete inputs per dataset and the fa
 cargo run --release -p texform-regression --bin counter_dump
 ```
 
-Each dataset is divided into chunks processed in fresh child processes to limit allocator retention. Small datasets produce `results/counter_map/<slug>.parquet`; larger ones produce `results/counter_map/<slug>/part-<offset>-<limit>.parquet`. Consumers can read either layout as a Parquet dataset without merging shards.
+Each dataset is divided into chunks processed in fresh child processes to limit allocator retention. Small datasets produce `results/counter_map/<slug>.parquet`; larger ones produce `results/counter_map/<slug>/part-<offset>-<limit>.parquet`. Consumers can read either layout as a Parquet dataset without merging shards. Each file stores `(formula_row, name, kind, mode, count)` where `formula_row` is the 0-based row index in the source corpus parquet, along with file-level `texform.counter_map.*` Parquet metadata (`schema_version`, `dataset`, `emitted_formulas`, `scanned_formulas`, `skipped_parse`, `skipped_empty`, `row_offset`, `texform_commit`, `counted_at`, `corpus_snapshot`).
 
 ## Result Locations
 
