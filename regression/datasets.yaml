@@ -1,7 +1,4 @@
 datasets:
-  - slug: linxy
-    file: data/linxy.parquet
-
   - slug: unimer
     file: data/unimer.parquet
 

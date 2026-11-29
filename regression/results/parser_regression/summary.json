@@ -1,25 +1,6 @@
 {
   "datasets": [
     {
-      "dataset": "linxy",
-      "dataset_row_count": 93579,
-      "total_tasks": 93579,
-      "completed": 93579,
-      "max_formula_len": 10000,
-      "length_filtered_count": 0,
-      "length_filtered_rate_pct": 0.00,
-      "strict": {
-        "ok": 92230,
-        "failed": 1349,
-        "failure_rate_pct": 1.44
-      },
-      "nonstrict": {
-        "ok": 93272,
-        "failed": 307,
-        "failure_rate_pct": 0.33
-      }
-    },
-    {
       "dataset": "unimer",
       "dataset_row_count": 606802,
       "total_tasks": 606801,
@@ -78,21 +59,21 @@
     }
   ],
   "overall": {
-    "dataset_count": 4,
-    "dataset_row_count": 1226621,
-    "total_tasks": 1226617,
+    "dataset_count": 3,
+    "dataset_row_count": 1133042,
+    "total_tasks": 1133038,
     "max_formula_len": 10000,
     "length_filtered_count": 4,
     "length_filtered_rate_pct": 0.00,
     "strict": {
-      "ok": 1208115,
-      "failed": 18502,
+      "ok": 1115885,
+      "failed": 17153,
       "failure_rate_pct": 1.51
     },
     "nonstrict": {
-      "ok": 1225507,
-      "failed": 1110,
-      "failure_rate_pct": 0.09
+      "ok": 1132235,
+      "failed": 803,
+      "failure_rate_pct": 0.07
     }
   }
 }

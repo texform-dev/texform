@@ -19,7 +19,6 @@ Inspect the selected and processed datasets in the output. Missing files or unre
 | --- | --- |
 | `unimer` | [UniMER](https://huggingface.co/datasets/wanderkid/UniMER_Dataset) |
 | `wikipedia` | Formulas from `enwiki-20250820-pages-articles-multistream` |
-| `linxy` | [LaTeX OCR](https://huggingface.co/datasets/linxy/LaTeX_OCR) |
 | `lf80m-benchmarks` | Benchmark configs from [latex-formulas-80M](https://huggingface.co/datasets/OleehyO/latex-formulas-80M) |
 
 ## Parser Regression
