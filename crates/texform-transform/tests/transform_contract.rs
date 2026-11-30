@@ -83,7 +83,7 @@ fn transform_contract_rewrite_phase_does_not_run_eliminated_form_check() {
         &mut ast,
         &parse_ctx,
         context.rewrite_plan(),
-        100,
+        texform_transform::RewriteConfig::DEFAULT.max_iterations,
         &mut recorder,
     )
     .expect("rewrite alone should not fail the eliminated-form contract");

@@ -896,8 +896,9 @@ class ConfigError(TexformError):
     Triggers include an unknown knowledge package name or transform profile, a
     ``config`` argument that is not the matching complete-config class (including
     a dict passed as ``config``), unknown override keys, wrong scalar types
-    (string or int instead of bool, float instead of int), a list where an object
-    is expected, and a config class instance used as a nested override value.
+    (string or int instead of bool, float instead of int), a zero
+    ``max_iterations``, a list where an object is expected, and a config class
+    instance used as a nested override value.
     """
 
 
@@ -2080,7 +2081,8 @@ class RewriteOverrides(TypedDict, total=False):
 
     Attributes:
         enabled: Overlay for ``RewriteConfig.enabled``.
-        max_iterations: Overlay for ``RewriteConfig.max_iterations``.
+        max_iterations: Overlay for ``RewriteConfig.max_iterations``. Must be
+            positive; ``0`` raises ``ConfigError``.
     """
 
     enabled: bool
@@ -2692,7 +2694,9 @@ class RewriteConfig:
 
     Attributes:
         enabled: Whether the phase runs. Defaults to ``True``.
-        max_iterations: The cap on fixed-point passes. Defaults to ``100``.
+        max_iterations: The cap on fixed-point passes. Must be positive;
+            constructing or assigning ``0`` raises ``ConfigError``. Defaults to
+            ``100``.
 
     Examples:
         cfg = texform.RewriteConfig(max_iterations=50)
@@ -2712,7 +2716,10 @@ class RewriteConfig:
 
         Args:
             enabled: Whether the phase runs.
-            max_iterations: The cap on fixed-point passes.
+            max_iterations: The cap on fixed-point passes. Must be positive.
+
+        Raises:
+            ConfigError: If ``max_iterations`` is ``0``.
         """
 
 

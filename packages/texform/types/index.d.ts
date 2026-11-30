@@ -1764,7 +1764,7 @@ export interface LowerAttributesConfig {
 export interface RewriteConfig {
   /** Whether the phase runs. When `false`, legacy syntax is left untouched. */
   enabled?: boolean;
-  /** Cap on Rewrite fixed-point passes. */
+  /** Cap on Rewrite fixed-point passes. Must be a positive integer; `0` throws `TexformConfigError`. */
   maxIterations?: number;
 }
 

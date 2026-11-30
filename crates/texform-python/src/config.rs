@@ -5,6 +5,8 @@
 //! `tuple` containers are accepted. Shared [`texform::bindings::read`] then
 //! applies `deny_unknown_fields` and the objects-only rule.
 
+use std::num::NonZeroUsize;
+
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 use serde::de::DeserializeOwned;
@@ -320,19 +322,37 @@ impl PyLowerAttributesConfig {
 pub(crate) struct PyRewriteConfig {
     #[pyo3(get, set)]
     enabled: bool,
-    #[pyo3(get, set)]
-    max_iterations: usize,
+    max_iterations: NonZeroUsize,
+}
+
+/// Raise `ConfigError` naming the field; PyO3's own `NonZeroUsize` extraction
+/// raises a bare `ValueError`.
+fn max_iterations_from_py(value: usize) -> PyResult<NonZeroUsize> {
+    NonZeroUsize::new(value).ok_or_else(|| {
+        ConfigError::new_err("invalid RewriteConfig: max_iterations must be greater than zero")
+    })
 }
 
 #[pymethods]
 impl PyRewriteConfig {
     #[new]
     #[pyo3(signature = (enabled = true, max_iterations = 100))]
-    fn new(enabled: bool, max_iterations: usize) -> Self {
-        Self {
+    fn new(enabled: bool, max_iterations: usize) -> PyResult<Self> {
+        Ok(Self {
             enabled,
-            max_iterations,
-        }
+            max_iterations: max_iterations_from_py(max_iterations)?,
+        })
+    }
+
+    #[getter]
+    fn max_iterations(&self) -> usize {
+        self.max_iterations.get()
+    }
+
+    #[setter]
+    fn set_max_iterations(&mut self, value: usize) -> PyResult<()> {
+        self.max_iterations = max_iterations_from_py(value)?;
+        Ok(())
     }
 
     fn __repr__(&self) -> String {

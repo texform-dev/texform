@@ -61,7 +61,9 @@ impl LowerAttributesConfigInput {
 #[serde(default, deny_unknown_fields, expecting = "an object")]
 pub struct RewriteConfigInput {
     pub enabled: Option<bool>,
-    pub max_iterations: Option<usize>,
+    /// Deserializing rejects zero, so every binding and the CLI refuse it
+    /// while reading the overlay.
+    pub max_iterations: Option<std::num::NonZeroUsize>,
 }
 
 impl RewriteConfigInput {
@@ -429,7 +431,7 @@ mod tests {
     fn disabled_rewrite() -> RewriteConfig {
         RewriteConfig {
             enabled: false,
-            max_iterations: 7,
+            max_iterations: std::num::NonZeroUsize::new(7).unwrap(),
         }
     }
 
@@ -505,7 +507,7 @@ mod tests {
         }
         .into_config(RewriteConfig::DEFAULT);
         assert!(!out.enabled);
-        assert_eq!(out.max_iterations, 100);
+        assert_eq!(out.max_iterations.get(), 100);
     }
 
     #[test]
@@ -619,7 +621,7 @@ mod tests {
 
         assert!(!config.lower_attributes.enabled);
         assert!(config.rewrite.enabled);
-        assert_eq!(config.rewrite.max_iterations, 100);
+        assert_eq!(config.rewrite.max_iterations.get(), 100);
         assert!(config.flatten_groups.enabled);
         assert!(!config.flatten_groups.preserve_rendered_spacing);
     }
@@ -756,7 +758,7 @@ mod tests {
         assert!(!out.parse.abort_on_error);
         assert_eq!(out.parse.max_group_depth, base.parse.max_group_depth);
         assert!(!out.transform.rewrite.enabled);
-        assert_eq!(out.transform.rewrite.max_iterations, 100);
+        assert_eq!(out.transform.rewrite.max_iterations.get(), 100);
         assert_eq!(out.transform.flatten_groups, base.transform.flatten_groups);
         assert_eq!(
             out.transform.lower_attributes,

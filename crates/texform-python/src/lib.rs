@@ -3471,6 +3471,32 @@ for key in (
     }
 
     #[test]
+    fn python_zero_rewrite_iterations_raise_config_error() {
+        run_python_test(
+            cr#"
+def expect_config_error(call):
+    try:
+        call()
+    except texform.ConfigError as error:
+        assert "max_iterations" in str(error), str(error)
+    else:
+        raise AssertionError("expected ConfigError")
+
+expect_config_error(lambda: texform.RewriteConfig(max_iterations=0))
+cfg = texform.RewriteConfig(max_iterations=3)
+expect_config_error(lambda: setattr(cfg, "max_iterations", 0))
+assert cfg.max_iterations == 3
+
+engine = texform.TransformEngine("corpus", knowledge_base=texform.KnowledgeBase(["base"]))
+expect_config_error(lambda: engine.normalize(r"a \over b", rewrite={"max_iterations": 0}))
+expect_config_error(
+    lambda: engine.transform(engine.parse(r"a \over b")["document"], rewrite={"max_iterations": 0})
+)
+"#,
+        );
+    }
+
+    #[test]
     fn python_flatten_groups_null_overlays_do_not_override() {
         run_python_test(
             cr#"

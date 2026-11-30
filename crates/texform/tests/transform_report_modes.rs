@@ -2,6 +2,8 @@
 
 mod support;
 
+use std::num::NonZeroUsize;
+
 use support::kb;
 use texform::{
     Document, Error, FlattenGroupsConfig, LowerAttributesConfig, NormalizeConfig, ParseConfig,
@@ -134,7 +136,9 @@ fn report_collection_preserves_output_ast_and_errors() {
 
     assert_same_error(&engine, "{", &engine.default_normalize_config());
     // One rewrite iteration cannot reach the fixed point after a rewrite applies.
-    let capped = config_with(&engine, |config| config.rewrite.max_iterations = 1);
+    let capped = config_with(&engine, |config| {
+        config.rewrite.max_iterations = NonZeroUsize::MIN
+    });
     assert_same_error(&engine, r"A \over B", &capped);
 }
 
@@ -156,7 +160,7 @@ fn one_engine_does_not_keep_report_state_across_calls() {
     assert!(error_category(&failed).starts_with("parse:"));
 
     let mut capped = *engine.default_transform_config();
-    capped.rewrite.max_iterations = 1;
+    capped.rewrite.max_iterations = NonZeroUsize::MIN;
     let transform = engine
         .transform_with_report(&mut parsed(&engine, r"A \over B"), &capped)
         .expect_err("transform failure");

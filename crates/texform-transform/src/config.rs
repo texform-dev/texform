@@ -1,5 +1,7 @@
 //! User-facing transform configuration.
 
+use std::num::NonZeroUsize;
+
 use crate::finalize_ast::FinalizeAstConfig;
 use crate::flatten_groups::FlattenGroupsConfig;
 use crate::lower_attributes::LowerAttributesConfig;
@@ -10,21 +12,22 @@ use crate::rewrite::{RuleKey, RuleLevelSet};
 ///
 /// Nested under [`TransformConfig::rewrite`] so Rewrite has the same shape as
 /// the other pipeline stages: an enable flag plus the settings that phase
-/// reads. `max_iterations` caps the fixed-point loop.
+/// reads. `max_iterations` caps the fixed-point loop; it is non-zero because
+/// the loop needs at least one pass to observe a fixed point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RewriteConfig {
     /// Run the fixed-point Rewrite loop (legacy-syntax modernization, alias
     /// canonicalization, macro expansion).
     pub enabled: bool,
     /// Upper bound on Rewrite fixed-point iterations before the run stops.
-    pub max_iterations: usize,
+    pub max_iterations: NonZeroUsize,
 }
 
 impl RewriteConfig {
     /// Enabled rewrite loop with the historical 100-iteration cap.
     pub const DEFAULT: Self = Self {
         enabled: true,
-        max_iterations: 100,
+        max_iterations: NonZeroUsize::new(100).unwrap(),
     };
 }
 

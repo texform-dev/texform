@@ -137,7 +137,7 @@ pub fn run(
     ast: &mut Ast,
     parse_ctx: &ParseContext,
     plan: &Plan,
-    max_iterations: usize,
+    max_iterations: std::num::NonZeroUsize,
     recorder: &mut ReportRecorder,
 ) -> Result<bool, RewriteError> {
     scheduler::drive_fixed_point(ast, parse_ctx, plan, max_iterations, recorder)

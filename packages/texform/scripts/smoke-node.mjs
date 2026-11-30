@@ -608,6 +608,19 @@ expectError(
   TexformConfigError,
 );
 
+const zeroIterationsError = expectError(
+  () => engine.normalize(overSrc, { rewrite: { maxIterations: 0 } }),
+  TexformConfigError,
+);
+assert.match(zeroIterationsError.message, /rewrite\.maxIterations/);
+expectError(
+  () =>
+    engine.transform(engine.parse(overSrc).document, {
+      rewrite: { maxIterations: 0 },
+    }),
+  TexformConfigError,
+);
+
 const omittedNormalize = engine.normalize(overSrc);
 assert.equal(
   engine.normalize(overSrc, { rewrite: undefined }),

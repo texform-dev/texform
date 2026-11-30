@@ -59,9 +59,6 @@ impl Normalizer {
             .build()
             .map_err(|error| error.to_string())?;
         let config = overrides.into_config(engine.default_normalize_config());
-        if config.transform.rewrite.max_iterations == 0 {
-            return Err("rewrite.max_iterations must be greater than zero".to_owned());
-        }
         Ok(Self { engine, config })
     }
 

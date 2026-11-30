@@ -508,7 +508,8 @@ mod tests {
 
     use super::*;
     use crate::bindings::input::{
-        FlattenGroupsConfigInput, RewriteConfigInput, SerializeOptionsInput, TransformConfigInput,
+        FlattenGroupsConfigInput, NormalizeConfigInput, RewriteConfigInput, SerializeOptionsInput,
+        TransformConfigInput,
     };
 
     #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -643,6 +644,20 @@ mod tests {
             float_int.inner().to_string().contains("invalid type"),
             "{}",
             float_int.inner()
+        );
+    }
+
+    #[test]
+    fn zero_rewrite_iterations_are_rejected_with_their_path() {
+        // Zero would leave the fixed-point loop no pass to confirm convergence.
+        let error = read::<NormalizeConfigInput>(json!({
+            "rewrite": { "enabled": false, "max_iterations": 0 }
+        }))
+        .expect_err("zero iteration cap should fail");
+        let message = format_read_error(&error, "normalize config", snake_to_camel);
+        assert_eq!(
+            message,
+            "invalid normalize config: rewrite.maxIterations: invalid value: integer `0`, expected a nonzero usize"
         );
     }
 

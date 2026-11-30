@@ -442,7 +442,7 @@ fn zero_rewrite_iterations_fail_before_reading_formulas() {
         assert_eq!(run.stdout, "");
         assert!(
             run.stderr
-                .contains("rewrite.max_iterations must be greater than zero")
+                .contains("rewrite.max_iterations: invalid value: integer `0`")
         );
         assert!(!run.stderr.contains("panicked"));
     }

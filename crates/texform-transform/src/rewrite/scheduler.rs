@@ -1,5 +1,7 @@
 //! Fixed-point scheduler for the rewrite phase.
 
+use std::num::NonZeroUsize;
+
 use rustc_hash::FxHashMap;
 
 use crate::ast::{Ast, NodeId, NodeKind};
@@ -15,7 +17,7 @@ pub(super) fn drive_fixed_point(
     ast: &mut Ast,
     parse_ctx: &ParseContext,
     plan: &Plan,
-    max_iterations: usize,
+    max_iterations: NonZeroUsize,
     recorder: &mut ReportRecorder,
 ) -> Result<bool, RewriteError> {
     let rules = plan.rules();
@@ -33,7 +35,7 @@ pub(super) fn drive_fixed_point(
     let rules_by_name = &plan.rules_by_name;
     let mut candidate_nodes: Vec<NodeId> = Vec::new();
 
-    for iteration in 0..max_iterations {
+    for iteration in 0..max_iterations.get() {
         let mut changed = false;
         candidate_nodes.clear();
         ast.visit_preorder(ast.root(), |id| {
@@ -93,13 +95,13 @@ pub(super) fn drive_fixed_point(
             recorder.record_rewrite_iterations(iteration + 1);
             return Ok(iteration > 0);
         }
-
-        if iteration + 1 == max_iterations {
-            return Err(RewriteError::MaxIterationsExceeded { max_iterations });
-        }
     }
 
-    unreachable!("loop body returns or errors on every iteration");
+    // Every pass so far applied a rule, so the budget ran out before a pass
+    // could confirm the fixed point.
+    Err(RewriteError::MaxIterationsExceeded {
+        max_iterations: max_iterations.get(),
+    })
 }
 
 /// Map each trigger name to the indices of the rules that trigger on it, in
