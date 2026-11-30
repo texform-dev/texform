@@ -134,7 +134,9 @@ fn unknown_names_follow_lexer_tokens_instead_of_leaf_restrictions() {
             assert_eq!(doc.ast.find_all(doc.ast.root(), |node| matches!(node, Node::Environment { name: actual, .. } if actual == &name)).len(), 1);
         }
     }
-    for name in ["", "foo bar", "alpha1", "begin", "end", "left", "right"] {
+    for name in [
+        "", "foo bar", "alpha1", "begin", "end", "left", "right", "sp", "sb",
+    ] {
         assert_eq!(
             rule(check_leaf(&command(name, 0, false), ContentMode::Math, &kb)),
             Rule::InvalidName,
@@ -148,7 +150,7 @@ fn unknown_names_follow_lexer_tokens_instead_of_leaf_restrictions() {
 
 #[test]
 fn invalid_runtime_names_fail_knowledge_base_building() {
-    for name in ["", "foo bar", "alpha1", "%", "\n"] {
+    for name in ["", "foo bar", "alpha1", "%", "\n", "sp", "sb"] {
         assert!(
             KnowledgeBase::builder()
                 .item(CommandItem::new(

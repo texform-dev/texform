@@ -247,3 +247,28 @@ fn double_square_brackets_are_registered_delimiters() {
         "{children:?}"
     );
 }
+
+#[test]
+fn kernel_script_aliases_parse_like_caret_and_underscore() {
+    let ctx = ParseContext::from_packages(&["base"]);
+    let parse = |source: &str| {
+        let output = ctx.parse(source, &ParseConfig::STRICT);
+        assert!(
+            output.diagnostics.is_empty(),
+            "{source}: {:?}",
+            output.diagnostics
+        );
+        output.document().expect("complete parse").to_syntax()
+    };
+    for (alias, plain) in [
+        (r"x\sb i\sp 2", r"x_i^2"),
+        (r"H\sp{(n)}_s", r"H^{(n)}_s"),
+        (r"f'\sp2", r"f'^2"),
+        (r"\sp\ast", r"^\ast"),
+    ] {
+        assert_eq!(parse(alias), parse(plain), "{alias}");
+    }
+    let duplicate = ctx.parse(r"x\sp a^b", &ParseConfig::STRICT);
+    assert!(duplicate.document().is_none());
+    assert!(!duplicate.diagnostics.is_empty());
+}

@@ -222,6 +222,13 @@ fn knowledge_base_builder_reports_invalid_items_and_packages() {
         build_with(CommandItem::new("x1", CommandKind::Prefix, AllowedMode::Math, "")),
         Err(KnowledgeBaseBuildError::InvalidName { name }) if name == "x1"
     ));
+    // `\sp` and `\sb` lex as `^` and `_`, so a record with either name could never match.
+    for name in ["sp", "sb"] {
+        assert!(matches!(
+            build_with(CommandItem::new(name, CommandKind::Prefix, AllowedMode::Math, "m")),
+            Err(KnowledgeBaseBuildError::InvalidName { name: rejected }) if rejected == name
+        ));
+    }
     assert!(matches!(
         KnowledgeBase::builder()
             .packages(&["missing-package"])

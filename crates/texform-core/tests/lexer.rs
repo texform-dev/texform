@@ -14,6 +14,29 @@ fn test_command_sequences() {
 }
 
 #[test]
+fn kernel_script_aliases_lex_as_script_markers() {
+    let tokens = |src| Token::lexer(src).map(Result::unwrap).collect::<Vec<_>>();
+    assert_eq!(
+        tokens(r"\sp2\sb{"),
+        [
+            Token::Superscript,
+            Token::Char('2'),
+            Token::Subscript,
+            Token::LBrace
+        ]
+    );
+    // Longest match keeps longer control words intact.
+    assert_eq!(
+        tokens(r"\spadesuit\sbox\spx"),
+        [
+            Token::ControlSeq("spadesuit"),
+            Token::ControlSeq("sbox"),
+            Token::ControlSeq("spx")
+        ]
+    );
+}
+
+#[test]
 fn test_structural_tokens() {
     let mut lex = Token::lexer(r"{a^b_c}$&");
     assert_eq!(lex.next(), Some(Ok(Token::LBrace)));

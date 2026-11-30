@@ -171,12 +171,15 @@ pub(super) fn signature(
 }
 
 /// Match control words and control symbols without interpreting escaped symbols.
+///
+/// `sp` and `sb` are excluded because the lexer reads `\sp` and `\sb` as the
+/// script markers `^` and `_`, so no control-sequence token carries them.
 pub(crate) fn valid_control_name(name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
     if name.bytes().all(|c| c.is_ascii_alphabetic()) {
-        return true;
+        return !matches!(name, "sp" | "sb");
     }
     let mut chars = name.chars();
     let c = chars.next().expect("nonempty name");

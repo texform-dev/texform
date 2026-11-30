@@ -9,9 +9,9 @@
       "length_filtered_count": 1,
       "length_filtered_rate_pct": 0.00,
       "strict": {
-        "ok": 601863,
-        "failed": 4938,
-        "failure_rate_pct": 0.81
+        "ok": 601976,
+        "failed": 4825,
+        "failure_rate_pct": 0.80
       },
       "nonstrict": {
         "ok": 606464,
@@ -66,9 +66,9 @@
     "length_filtered_count": 4,
     "length_filtered_rate_pct": 0.00,
     "strict": {
-      "ok": 1115885,
-      "failed": 17153,
-      "failure_rate_pct": 1.51
+      "ok": 1115998,
+      "failed": 17040,
+      "failure_rate_pct": 1.50
     },
     "nonstrict": {
       "ok": 1132235,

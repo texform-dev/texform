@@ -73,16 +73,22 @@ pub enum Token<'src> {
     #[token("#")]
     Parameter,
 
-    /// Caret: ^
+    /// Caret: ^, or the control word `\sp`
     /// - catcode 7: Superscript
     /// - Indicates superscript in math mode
+    /// - The LaTeX kernel defines `\let\sp=^`, so `\sp` is the same token
+    ///   to TeX and never reaches command lookup; a longer control word such
+    ///   as `\spadesuit` still lexes as [`Token::ControlSeq`]
     #[token("^")]
+    #[token(r"\sp")]
     Superscript,
 
-    /// Underscore: _
+    /// Underscore: _, or the control word `\sb`
     /// - catcode 8: Subscript
     /// - Indicates subscript in math mode
+    /// - `\sb` follows the kernel's `\let\sb=_`, like `\sp` above
     #[token("_")]
+    #[token(r"\sb")]
     Subscript,
 
     /// Star/Asterisk: *
