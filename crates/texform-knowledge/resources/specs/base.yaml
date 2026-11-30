@@ -1113,6 +1113,12 @@ commands:
     tags:
       - spacing
       - mathjax-extension
+  - name: sb
+    kind: prefix
+    argspec: m
+    allowed_mode: math
+    tags:
+      - discouraged
   - name: scalebox
     kind: prefix
     argspec: m:R o:R m:T
@@ -1172,6 +1178,12 @@ commands:
     allowed_mode: math
     tags:
       - spacing
+  - name: sp
+    kind: prefix
+    argspec: m
+    allowed_mode: math
+    tags:
+      - discouraged
   - name: space
     kind: prefix
     argspec: ''
