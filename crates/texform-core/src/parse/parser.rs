@@ -1,12 +1,11 @@
 //! Core hand-written recursive descent parser state, scope guards,
 //! checkpointing, and diagnostic emission primitives.
 
-use std::borrow::Cow;
 use std::num::NonZeroU32;
 
 use texform_interface::syntax_node::ContentMode;
 
-use crate::ast::{Ast, GroupKind, Node, NodeId, NodeMap};
+use crate::ast::{Ast, AstStr, GroupKind, Node, NodeId, NodeMap};
 use crate::lexer::Token;
 use crate::parse::config::ParseConfig;
 use crate::parse::context::ParseContext;
@@ -61,29 +60,18 @@ pub(crate) enum RecoveryHint {
 
 /// Live entry on the parser's open-environment stack.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct OpenEnv<'src> {
-    pub name: Cow<'src, str>,
-    pub begin_span: Span,
-    pub name_span: Span,
-    pub body_mode: ContentMode,
+pub(crate) struct OpenEnv {
+    pub name: AstStr,
     /// Diagnostic index where an EOF `UnclosedEnvironment` was already emitted
     /// for this environment; cleared symmetrically on [`TokenParser::rewind`].
     eof_reported_at: Option<usize>,
 }
 
-impl<'src> OpenEnv<'src> {
+impl OpenEnv {
     #[inline]
-    pub(crate) fn new(
-        name: Cow<'src, str>,
-        begin_span: Span,
-        name_span: Span,
-        body_mode: ContentMode,
-    ) -> Self {
+    pub(crate) fn new(name: AstStr) -> Self {
         Self {
             name,
-            begin_span,
-            name_span,
-            body_mode,
             eof_reported_at: None,
         }
     }
@@ -138,13 +126,21 @@ struct ContextFrame {
     fixed_end: Option<usize>,
 }
 
+#[derive(Default)]
+pub(super) struct ParserBuffers {
+    items: Vec<NodeId>,
+    pub(super) diagnostics: Vec<ParseDiagnostic>,
+    context_stack: Vec<ContextFrame>,
+    env_stack: Vec<OpenEnv>,
+}
+
 /// Reusable scratch buffers owned across repeated span-less parses.
 #[doc(hidden)]
 #[derive(Default)]
 pub struct ParseScratch {
     pub(crate) tokens: Vec<Token<'static>>,
     pub(crate) spans: Vec<Span>,
-    pub(crate) items_buf: Vec<NodeId>,
+    pub(super) buffers: ParserBuffers,
     /// Parsed AST populated by [`crate::parse::KnowledgeBase::parse_ast_complete_with_scratch`].
     pub ast: Ast,
 }
@@ -163,7 +159,10 @@ impl ParseScratch {
     pub fn clear_for_pool(&mut self) {
         clear_capped(&mut self.tokens);
         clear_capped(&mut self.spans);
-        clear_capped(&mut self.items_buf);
+        clear_capped(&mut self.buffers.items);
+        clear_capped(&mut self.buffers.diagnostics);
+        clear_capped(&mut self.buffers.context_stack);
+        clear_capped(&mut self.buffers.env_stack);
         self.ast.clear_for_pool();
     }
 }
@@ -190,7 +189,7 @@ pub(crate) struct TokenParser<'tok, 'src, 'ctx> {
     // Diagnostics and recovery context, maintained live instead of re-lexing afterwards
     diagnostics: Vec<ParseDiagnostic>,
     context_stack: Vec<ContextFrame>,
-    env_stack: Vec<OpenEnv<'src>>,
+    env_stack: Vec<OpenEnv>,
     /// Active floor of `env_stack` for the current sub-window; isolates command
     /// arguments from outer environments.
     env_stack_base: usize,
@@ -215,7 +214,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         config: &'ctx ParseConfig,
         ast: Ast,
         spans: Option<Vec<Option<(NonZeroU32, Span)>>>,
-        items_buf: Vec<NodeId>,
+        buffers: ParserBuffers,
     ) -> Self {
         Self {
             cursor,
@@ -225,14 +224,14 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             ast,
             spans,
             has_errors: false,
-            items_buf,
+            items_buf: buffers.items,
             group_depth: 0,
             recursion_depth: 0,
             row_break_skips_spaces: false,
             math_stop: MathStop::Default,
-            diagnostics: Vec::new(),
-            context_stack: Vec::new(),
-            env_stack: Vec::new(),
+            diagnostics: buffers.diagnostics,
+            context_stack: buffers.context_stack,
+            env_stack: buffers.env_stack,
             env_stack_base: 0,
         }
     }
@@ -256,30 +255,30 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         } else {
             None
         };
-        let items_buf = Vec::with_capacity(cursor.len().clamp(8, 64));
-        Self::init_with(cursor, src, ctx, config, ast, spans, items_buf)
+        let buffers = ParserBuffers {
+            items: Vec::with_capacity(cursor.len().clamp(8, 64)),
+            ..Default::default()
+        };
+        Self::init_with(cursor, src, ctx, config, ast, spans, buffers)
     }
 
-    /// Construct a span-less parser reusing buffers from `ast_buf` and `items_buf`.
-    pub(crate) fn new_with_scratch(
+    /// Construct a span-less parser reusing buffers from the scratch pool.
+    pub(super) fn new_with_scratch(
         cursor: Cursor<'tok, 'src>,
         src: &'src str,
         ctx: &'ctx ParseContext,
         config: &'ctx ParseConfig,
         root_mode: ContentMode,
         ast_buf: &mut Ast,
-        items_buf_slot: &mut Vec<NodeId>,
+        buffers: &mut ParserBuffers,
     ) -> Self {
         let est = cursor.len().saturating_add(4);
         let mut ast = std::mem::replace(ast_buf, Ast::empty_placeholder());
         ast.reset_for_reuse(root_mode, est);
-        let mut items_buf = std::mem::take(items_buf_slot);
-        items_buf.clear();
-        let min_items = cursor.len().clamp(8, 64);
-        if items_buf.capacity() < min_items {
-            items_buf.reserve(min_items);
-        }
-        Self::init_with(cursor, src, ctx, config, ast, None, items_buf)
+        let mut buffers = std::mem::take(buffers);
+        buffers.items.clear();
+        buffers.items.reserve(cursor.len().clamp(8, 64));
+        Self::init_with(cursor, src, ctx, config, ast, None, buffers)
     }
 
     /// Consume a 3-token single-character braced sequence `{c}` at the cursor.
@@ -305,16 +304,21 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         }
     }
 
-    /// Return reusable buffers into `ast_buf`/`items_buf_slot` and yield `(has_errors, raw_diagnostics)`.
+    /// Return reusable buffers to the pool and report whether the tree contains errors.
     #[inline]
-    pub(crate) fn finish_into_scratch(
+    pub(super) fn finish_into_scratch(
         self,
         ast_buf: &mut Ast,
-        items_buf_slot: &mut Vec<NodeId>,
-    ) -> (bool, Vec<ParseDiagnostic>) {
+        buffers: &mut ParserBuffers,
+    ) -> bool {
         *ast_buf = self.ast;
-        *items_buf_slot = self.items_buf;
-        (self.has_errors, self.diagnostics)
+        *buffers = ParserBuffers {
+            items: self.items_buf,
+            context_stack: self.context_stack,
+            env_stack: self.env_stack,
+            diagnostics: self.diagnostics,
+        };
+        self.has_errors
     }
 
     /// Allocate a leaf node directly into the AST arena and record its span.
@@ -508,7 +512,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
 
     /// Active open environments visible in the current sub-window.
     #[inline]
-    pub(crate) fn active_envs(&self) -> &[OpenEnv<'src>] {
+    pub(crate) fn active_envs(&self) -> &[OpenEnv] {
         &self.env_stack[self.env_stack_base..]
     }
 
@@ -527,7 +531,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
     pub(crate) fn mark_active_envs_eof_reported(&mut self, name: &str, diag_idx: usize) {
         let base = self.env_stack_base;
         for env in &mut self.env_stack[base..] {
-            if env.name.as_ref() == name {
+            if env.name.as_str() == name {
                 env.eof_reported_at.get_or_insert(diag_idx);
             }
         }
@@ -619,7 +623,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
     /// and updating `row_break_skips_spaces`.
     pub(crate) fn with_env<R>(
         &mut self,
-        env: OpenEnv<'src>,
+        env: OpenEnv,
         row_break_skips_spaces: bool,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
@@ -836,7 +840,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             return true;
         }
         if let Some(top_env) = self.active_envs().last() {
-            let env_name = top_env.name.as_ref().to_owned();
+            let env_name = top_env.name.clone();
             let diag_idx = self.diagnostics.len();
             self.emit_diag(diagnostics::unclosed_environment(&env_name, span, None));
             self.mark_active_envs_eof_reported(&env_name, diag_idx);
@@ -869,13 +873,8 @@ mod tests {
     use crate::lexer::lex_source;
     use crate::parse::ParseDiagnosticKind;
 
-    fn make_env(name: &'static str) -> OpenEnv<'static> {
-        OpenEnv::new(
-            Cow::Borrowed(name),
-            Span::new(0, 6),
-            Span::new(6, 6 + name.len() + 2),
-            ContentMode::Math,
-        )
+    fn make_env(name: &'static str) -> OpenEnv {
+        OpenEnv::new(name.into())
     }
 
     #[test]
@@ -926,7 +925,7 @@ mod tests {
                         assert!(p.row_break_skips_spaces());
                         assert_eq!(p.math_stop(), MathStop::ControlParen);
                         assert_eq!(p.active_envs().len(), 1);
-                        assert_eq!(p.active_envs()[0].name.as_ref(), "array");
+                        assert_eq!(p.active_envs()[0].name.as_str(), "array");
                         Ok(())
                     })
                 })

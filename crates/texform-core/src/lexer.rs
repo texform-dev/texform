@@ -191,37 +191,29 @@ pub(crate) struct TokenStream<'src> {
     pub spans: Vec<Span>,
 }
 
-/// ASCII byte dispatch table for the scanner fast path.
-///
-/// `0` means ordinary printable ASCII character (`Token::Char(b as char)`).
-/// `1` means whitespace, special TeX byte, or invalid control byte that needs
-/// dedicated handling.
-const ASCII_SPECIAL: [u8; 128] = {
-    let mut t = [0u8; 128];
-    // Control chars 0x00..=0x1F and DEL 0x7F
-    let mut i = 0;
-    while i < 0x20 {
-        t[i] = 1;
-        i += 1;
+/// Tokens determined by a single printable ASCII byte, without lookahead.
+static ASCII_TOKENS: [Option<Token<'static>>; 128] = {
+    let mut table = [None; 128];
+    let mut b = b'!';
+    while b <= b'~' {
+        table[b as usize] = match b {
+            b'\\' | b'%' | b'\'' => None,
+            b'{' => Some(Token::LBrace),
+            b'}' => Some(Token::RBrace),
+            b'^' => Some(Token::Superscript),
+            b'_' => Some(Token::Subscript),
+            b'[' => Some(Token::LBracket),
+            b']' => Some(Token::RBracket),
+            b'&' => Some(Token::Alignment),
+            b'$' => Some(Token::MathShift),
+            b'*' => Some(Token::Star),
+            b'~' => Some(Token::ActiveChar),
+            b'#' => Some(Token::Parameter),
+            _ => Some(Token::Char(b as char)),
+        };
+        b += 1;
     }
-    t[0x7F] = 1;
-    // Special TeX characters & space
-    t[b' ' as usize] = 1;
-    t[b'\\' as usize] = 1;
-    t[b'{' as usize] = 1;
-    t[b'}' as usize] = 1;
-    t[b'^' as usize] = 1;
-    t[b'_' as usize] = 1;
-    t[b'[' as usize] = 1;
-    t[b']' as usize] = 1;
-    t[b'&' as usize] = 1;
-    t[b'$' as usize] = 1;
-    t[b'*' as usize] = 1;
-    t[b'~' as usize] = 1;
-    t[b'#' as usize] = 1;
-    t[b'\'' as usize] = 1;
-    t[b'%' as usize] = 1;
-    t
+    table
 };
 
 /// Advance past consecutive ASCII whitespace and UTF-8 U+00A0 bytes from `i`.
@@ -324,10 +316,12 @@ fn scan_next<'src>(
         let start = i;
         let b = bytes[i];
 
-        if b < 0x80 && ASCII_SPECIAL[b as usize] == 0 {
+        if b < 0x80
+            && let Some(token) = ASCII_TOKENS[b as usize]
+        {
             let end = start + 1;
             *pos = end;
-            return Some((Ok(Token::Char(b as char)), start, end));
+            return Some((Ok(token), start, end));
         }
 
         match b {
@@ -346,25 +340,6 @@ fn scan_next<'src>(
             }
             b'\\' => {
                 let (tok, end) = scan_control_seq(src, bytes, start);
-                *pos = end;
-                return Some((Ok(tok), start, end));
-            }
-            b'{' | b'}' | b'^' | b'_' | b'[' | b']' | b'&' | b'$' | b'*' | b'~' | b'#' => {
-                let tok = match b {
-                    b'{' => Token::LBrace,
-                    b'}' => Token::RBrace,
-                    b'^' => Token::Superscript,
-                    b'_' => Token::Subscript,
-                    b'[' => Token::LBracket,
-                    b']' => Token::RBracket,
-                    b'&' => Token::Alignment,
-                    b'$' => Token::MathShift,
-                    b'*' => Token::Star,
-                    b'~' => Token::ActiveChar,
-                    b'#' => Token::Parameter,
-                    _ => unreachable!(),
-                };
-                let end = start + 1;
                 *pos = end;
                 return Some((Ok(tok), start, end));
             }

@@ -157,7 +157,7 @@ impl TokenParser<'_, '_, '_> {
                 let belongs_to_outer_env = self
                     .active_envs()
                     .iter()
-                    .any(|env| env.name.as_ref() == end_name.as_ref());
+                    .any(|env| env.name.as_str() == end_name.as_ref());
                 if belongs_to_outer_env {
                     // Leave outer environments' closing tags for their owners.
                     self.cursor.set_pos(before_ws);
@@ -223,7 +223,6 @@ impl TokenParser<'_, '_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use std::borrow::Cow;
 
     use super::*;
     use crate::ast::Node;
@@ -384,12 +383,7 @@ mod tests {
         let config = ParseConfig::LENIENT;
         let mut p = parser_for(&stream_outer, src_outer, &ctx, &config);
 
-        let outer_env = OpenEnv::new(
-            Cow::Borrowed("matrix"),
-            Span::new(0, 0),
-            Span::new(0, 0),
-            ContentMode::Math,
-        );
+        let outer_env = OpenEnv::new("matrix".into());
         let node = p.with_env(outer_env, false, |p| {
             let cp = p.checkpoint();
             p.emit_diag(diagnostics::environment_name_mismatch(

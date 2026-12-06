@@ -23,7 +23,7 @@ struct NormalizeScratch {
 }
 
 thread_local! {
-    static NORMALIZE_SCRATCH: std::cell::RefCell<Option<NormalizeScratch>> =
+    static NORMALIZE_SCRATCH: std::cell::RefCell<Option<Box<NormalizeScratch>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -31,7 +31,7 @@ thread_local! {
 ///
 /// If a nested call occurs on the same thread while the pool slot is checked
 /// out, it falls back to a fresh temporary scratch instance without panicking.
-struct ScratchGuard(Option<NormalizeScratch>);
+struct ScratchGuard(Option<Box<NormalizeScratch>>);
 
 impl ScratchGuard {
     #[inline]
@@ -47,7 +47,7 @@ impl ScratchGuard {
     #[inline]
     fn get_mut(&mut self) -> &mut NormalizeScratch {
         self.0
-            .as_mut()
+            .as_deref_mut()
             .expect("scratch guard holds value until drop")
     }
 }

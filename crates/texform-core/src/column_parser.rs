@@ -52,6 +52,23 @@ impl fmt::Display for ColumnParseError {
 }
 
 pub fn parse_column_template(template: &str) -> Result<ColumnSpec, ColumnParseError> {
+    let state = parse_columns(template)?;
+    let mut spec = ColumnSpec::new(template.to_string(), state.template.clone());
+    set_column_aligns(&state, &mut spec);
+    set_column_widths(&state, &mut spec);
+    set_column_spacing(&state, &mut spec);
+    set_column_lines(&state, &mut spec);
+    set_padding(&state, &mut spec);
+    set_column_extras(&state, &mut spec);
+
+    Ok(spec)
+}
+
+pub(crate) fn validate_column_template(template: &str) -> Result<(), ColumnParseError> {
+    parse_columns(template).map(|_| ())
+}
+
+fn parse_columns(template: &str) -> Result<ColumnState, ColumnParseError> {
     let mut state = ColumnState::new(template);
     let mut n = 0usize;
 
@@ -66,16 +83,7 @@ pub fn parse_column_template(template: &str) -> Result<ColumnSpec, ColumnParseEr
         state.current_char = current_char;
         handle_column_char(current_char, &mut state)?;
     }
-
-    let mut spec = ColumnSpec::new(template.to_string(), state.template.clone());
-    set_column_aligns(&state, &mut spec);
-    set_column_widths(&state, &mut spec);
-    set_column_spacing(&state, &mut spec);
-    set_column_lines(&state, &mut spec);
-    set_padding(&state, &mut spec);
-    set_column_extras(&state, &mut spec);
-
-    Ok(spec)
+    Ok(state)
 }
 
 #[derive(Clone)]

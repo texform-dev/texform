@@ -98,7 +98,8 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             let body_start_pos = p.cursor.pos();
             let body_start_byte = p.cursor.byte_pos();
             let row_break_skips = known && row_break_skips_spaces_in_environment(name.as_ref());
-            let open_env = OpenEnv::new(name.clone(), begin_span, name_span, body_mode);
+            let name = AstStr::from(name.as_ref());
+            let open_env = OpenEnv::new(name.clone());
 
             let (body, eof_reported) = p.with_env(open_env, row_break_skips, |p| {
                 p.with_context("environment body", body_start_byte, |p| {
@@ -131,7 +132,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             let span = p.cursor.span_of_range(env_start_pos..p.cursor.pos());
             Ok(p.alloc_node(
                 Node::Environment {
-                    name: AstStr::from(name.as_ref()),
+                    name,
                     args: args.into_boxed_slice(),
                     known,
                     body,
@@ -158,7 +159,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                         let belongs_to_outer = self
                             .active_envs()
                             .iter()
-                            .any(|env| env.name.as_ref() == found_name.as_ref());
+                            .any(|env| env.name.as_str() == found_name.as_ref());
                         if !belongs_to_outer {
                             // Likely typo in closing tag: consume `\end{found}`
                             // so it is not left dangling.

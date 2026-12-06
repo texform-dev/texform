@@ -3,7 +3,7 @@
 
 use texform_interface::syntax_node::{ContentMode, Delimiter};
 
-use crate::column_parser::parse_column_template;
+use crate::column_parser::validate_column_template;
 use crate::dimension::is_valid_dimension_unit;
 use crate::knowledge::{ArgSpec, Catalog, DelimiterToken, ValueKind};
 use crate::lexer::Token;
@@ -570,7 +570,7 @@ pub(super) fn parse_keyval_slice(
 pub(super) fn parse_column_slice(tokens: &[Token<'_>]) -> Result<String, String> {
     let raw = tokens_to_string(tokens);
     let normalized = raw.trim().to_string();
-    parse_column_template(&normalized).map_err(|err| err.to_string())?;
+    validate_column_template(&normalized).map_err(|err| err.to_string())?;
     Ok(normalized)
 }
 

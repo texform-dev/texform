@@ -67,7 +67,7 @@ pub(crate) fn parse_with_context_mode(
 }
 
 /// Fast path for `TransformEngine::normalize` reusing caller-owned scratch
-/// buffers (`spans`, `items_buf`, and `ast`).
+/// buffers for lexing and parsing.
 ///
 /// On success, the parsed AST is stored in `scratch.ast`. On failure, falls
 /// back to the full document parse so [`ParseError::document`] keeps spans.
@@ -88,7 +88,7 @@ pub(crate) fn parse_ast_complete_with_scratch(
         }
     };
 
-    let (ok, has_errors, raw_diagnostics) = {
+    let (ok, has_errors) = {
         let cursor = Cursor::new(tokens.as_slice(), &scratch.spans, src.len());
         let mut parser = TokenParser::new_with_scratch(
             cursor,
@@ -97,24 +97,25 @@ pub(crate) fn parse_ast_complete_with_scratch(
             config,
             mode,
             &mut scratch.ast,
-            &mut scratch.items_buf,
+            &mut scratch.buffers,
         );
         let ok = parser.parse_root(mode).is_ok();
-        let (has_errors, raw_diagnostics) =
-            parser.finish_into_scratch(&mut scratch.ast, &mut scratch.items_buf);
-        (ok, has_errors, raw_diagnostics)
+        let has_errors = parser.finish_into_scratch(&mut scratch.ast, &mut scratch.buffers);
+        (ok, has_errors)
     };
-    if ok && !has_errors {
+    if !ok {
+        return Err(ParseError {
+            diagnostics: finish_diagnostics(std::mem::take(&mut scratch.buffers.diagnostics)),
+            document: None,
+        });
+    }
+
+    scratch.buffers.diagnostics.clear();
+
+    if !has_errors {
         #[cfg(debug_assertions)]
         scratch.ast.assert_invariants();
         return Ok(());
-    }
-
-    if !ok {
-        return Err(ParseError {
-            diagnostics: finish_diagnostics(raw_diagnostics),
-            document: None,
-        });
     }
 
     // Rare partial recovery path: re-parse with spans so `ParseError::document`

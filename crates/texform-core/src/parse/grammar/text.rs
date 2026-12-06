@@ -107,7 +107,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
     /// folding consecutive whitespace runs into a single ASCII space.
     fn parse_text_chunk(&mut self) -> NodeId {
         let start_pos = self.cursor.pos();
-        let mut buf = String::new();
+        let mut buf = AstStr::new();
         let mut last_was_space = false;
 
         while let Some(tok) = self.cursor.peek() {
@@ -137,7 +137,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         }
 
         let span = self.cursor.span_of_range(start_pos..self.cursor.pos());
-        self.alloc_leaf(Node::Text(AstStr::from(buf)), span)
+        self.alloc_leaf(Node::Text(buf), span)
     }
 
     /// Parse an unbraced mandatory text-mode argument.
