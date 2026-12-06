@@ -16,6 +16,58 @@ use crate::document::Document;
 use crate::error::Error;
 use crate::parser::{Parser, ParserBuilder};
 
+#[derive(Default)]
+struct NormalizeScratch {
+    parse: texform_core::parse::ParseScratch,
+    transform: texform_transform::TransformScratch,
+}
+
+thread_local! {
+    static NORMALIZE_SCRATCH: std::cell::RefCell<Option<NormalizeScratch>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Reentrant-safe RAII lease for thread-local normalize scratch buffers.
+///
+/// If a nested call occurs on the same thread while the pool slot is checked
+/// out, it falls back to a fresh temporary scratch instance without panicking.
+struct ScratchGuard(Option<NormalizeScratch>);
+
+impl ScratchGuard {
+    #[inline]
+    fn checkout() -> Self {
+        let scratch = NORMALIZE_SCRATCH
+            .try_with(|cell| cell.borrow_mut().take())
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        Self(Some(scratch))
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut NormalizeScratch {
+        self.0
+            .as_mut()
+            .expect("scratch guard holds value until drop")
+    }
+}
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        if let Some(mut scratch) = self.0.take() {
+            scratch.parse.clear_for_pool();
+            scratch.transform.clear_for_pool();
+            let _ = NORMALIZE_SCRATCH.try_with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut()
+                    && slot.is_none()
+                {
+                    *slot = Some(scratch);
+                }
+            });
+        }
+    }
+}
+
 /// Parser plus transform pipeline for one normalization profile.
 ///
 /// Documents passed to transformation must share the engine's knowledge-base
@@ -167,9 +219,16 @@ impl TransformEngine {
     /// supplied [`NormalizeConfig`] for both parsing and
     /// transformation. The call does not collect a report.
     pub fn normalize_with(&self, src: &str, config: &NormalizeConfig) -> Result<String, Error> {
-        let mut document = self.parse_complete(src, config)?;
-        self.transform_with(&mut document, &config.transform)?;
-        Ok(document.to_latex()?)
+        let (normalized, ()) =
+            self.normalize_with_scratch(src, config, |ast, parse_ctx, transform_scratch| {
+                self.transform.run_with_scratch(
+                    ast,
+                    parse_ctx,
+                    &config.transform,
+                    transform_scratch,
+                )
+            })?;
+        Ok(normalized)
     }
 
     /// Parse, transform, and serialize a formula, returning text and a diagnostic report.
@@ -184,12 +243,16 @@ impl TransformEngine {
         src: &str,
         config: &NormalizeConfig,
     ) -> Result<NormalizeReportResult, Error> {
-        let mut document = self.parse_complete(src, config)?;
-        let report = self.transform_with_report(&mut document, &config.transform)?;
-        Ok(NormalizeReportResult {
-            normalized: document.to_latex()?,
-            report,
-        })
+        let (normalized, report) =
+            self.normalize_with_scratch(src, config, |ast, parse_ctx, transform_scratch| {
+                self.transform.run_with_report_and_scratch(
+                    ast,
+                    parse_ctx,
+                    &config.transform,
+                    transform_scratch,
+                )
+            })?;
+        Ok(NormalizeReportResult { normalized, report })
     }
 
     /// Unstable research entry for string-to-string FlattenGroups guard overlays.
@@ -203,13 +266,64 @@ impl TransformEngine {
         config: &NormalizeConfig,
         overlay: &texform_transform::FlattenGroupsGuardsOverlay,
     ) -> Result<NormalizeReportResult, Error> {
-        let mut document = self.parse_complete(src, config)?;
-        let report =
-            self.transform_with_flatten_groups_guards(&mut document, &config.transform, overlay)?;
-        Ok(NormalizeReportResult {
-            normalized: document.to_latex()?,
-            report,
-        })
+        let (normalized, report) =
+            self.normalize_with_scratch(src, config, |ast, parse_ctx, transform_scratch| {
+                self.transform.run_with_flatten_groups_guards_and_scratch(
+                    ast,
+                    parse_ctx,
+                    &config.transform,
+                    overlay,
+                    transform_scratch,
+                )
+            })?;
+        Ok(NormalizeReportResult { normalized, report })
+    }
+
+    fn normalize_with_scratch<T>(
+        &self,
+        src: &str,
+        config: &NormalizeConfig,
+        run: impl FnOnce(
+            &mut texform_core::ast::Ast,
+            &texform_core::parse::KnowledgeBase,
+            &mut texform_transform::TransformScratch,
+        ) -> Result<T, texform_transform::TransformError>,
+    ) -> Result<(String, T), Error> {
+        let mut guard = ScratchGuard::checkout();
+        let scratch = guard.get_mut();
+        let parse_ctx = self.parser.inner();
+        self.parse_ast_complete_with_scratch(src, config, &mut scratch.parse)?;
+        #[cfg(debug_assertions)]
+        {
+            scratch.parse.ast.assert_invariants();
+            debug_assert_ast_conformant(&scratch.parse.ast, parse_ctx, "parse output");
+        }
+        let extra = run(&mut scratch.parse.ast, parse_ctx, &mut scratch.transform)?;
+        #[cfg(debug_assertions)]
+        {
+            scratch.parse.ast.assert_invariants();
+            debug_assert_ast_conformant(&scratch.parse.ast, parse_ctx, "transform output");
+        }
+        // `Document::to_latex` delegates directly to `serialize(&self.ast)`.
+        let normalized = texform_core::serialize::serialize(&scratch.parse.ast);
+        Ok((normalized, extra))
+    }
+
+    fn parse_ast_complete_with_scratch(
+        &self,
+        src: &str,
+        config: &NormalizeConfig,
+        scratch: &mut texform_core::parse::ParseScratch,
+    ) -> Result<(), Error> {
+        self.parser
+            .inner()
+            .parse_ast_complete_with_scratch(src, &config.parse, scratch)
+            .map_err(|err| {
+                Error::Parse(crate::parse_result::ParseError {
+                    document: err.document.map(|doc| Box::new(Document::from_core(*doc))),
+                    diagnostics: err.diagnostics,
+                })
+            })
     }
 
     fn ensure_engine_document(&self, document: &Document) -> Result<(), Error> {
@@ -220,14 +334,6 @@ impl TransformEngine {
             return Err(Error::IncompleteTree);
         }
         Ok(())
-    }
-
-    fn parse_complete(&self, src: &str, config: &NormalizeConfig) -> Result<Document, Error> {
-        let (document, _) = self
-            .parser
-            .parse_with(src, &config.parse)
-            .try_into_document()?;
-        Ok(document)
     }
 
     /// Default transform configuration used by [`transform`](Self::transform).
@@ -319,4 +425,116 @@ fn debug_assert_conformant(document: &Document) {
         document.__validate_conformance().is_ok(),
         "transform output violates document conformance"
     );
+}
+
+#[cfg(debug_assertions)]
+fn debug_assert_ast_conformant(
+    ast: &texform_core::ast::Ast,
+    kb: &texform_core::parse::KnowledgeBase,
+    stage: &str,
+) {
+    if let Err(error) = texform_core::document::__validate_ast_conformance(ast, kb) {
+        panic!("{stage} violates document conformance: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn normalize_scratch_reuses_pool_across_errors_and_reentrant_calls() {
+        let engine = TransformEngine::builder()
+            .profile(Profile::Corpus)
+            .build()
+            .expect("corpus engine should build");
+        let strict = NormalizeConfig {
+            parse: ParseConfig::STRICT,
+            transform: *engine.default_transform_config(),
+        };
+
+        assert_eq!(
+            engine.normalize(r"a \over b").unwrap(),
+            r"\frac { a } { b }"
+        );
+
+        // Trigger a parse error (partial recovery) and verify the next call reuses a clean scratch.
+        assert!(matches!(
+            engine.normalize_with(r"\unknownCmd + { a", &strict),
+            Err(Error::Parse(_))
+        ));
+        assert_eq!(
+            engine.normalize_with(r"x^2 + y_1", &strict).unwrap(),
+            "x ^ { 2 } + y _ { 1 }"
+        );
+
+        // Trigger an unrecoverable parse error, then run with report.
+        assert!(matches!(
+            engine.normalize_with(r"\begin{matrix} x", &strict),
+            Err(Error::Parse(_))
+        ));
+        let reported = engine
+            .normalize_with_report(r"{ a \over b }", &strict)
+            .unwrap();
+        assert_eq!(reported.normalized, r"\frac { a } { b }");
+
+        // Hold the thread-local lease to exercise reentrant fallback without panicking.
+        {
+            let _held = ScratchGuard::checkout();
+            assert_eq!(engine.normalize(r"{ x } ^ { 2 }").unwrap(), "x ^ { 2 }");
+            assert!(matches!(
+                engine.normalize_with(r"\unknownCmd", &strict),
+                Err(Error::Parse(_))
+            ));
+        }
+
+        // Subsequent call after dropping the held lease still succeeds.
+        assert_eq!(
+            engine.normalize(r"a \over b").unwrap(),
+            r"\frac { a } { b }"
+        );
+    }
+
+    #[test]
+    fn normalize_scratch_is_isolated_across_threads() {
+        let engine = Arc::new(
+            TransformEngine::builder()
+                .profile(Profile::Corpus)
+                .build()
+                .expect("corpus engine should build"),
+        );
+        let strict = NormalizeConfig {
+            parse: ParseConfig::STRICT,
+            transform: *engine.default_transform_config(),
+        };
+
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let engine = Arc::clone(&engine);
+                let strict = strict.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..8 {
+                        assert_eq!(
+                            engine.normalize(r"a \over b").unwrap(),
+                            r"\frac { a } { b }"
+                        );
+                        assert!(matches!(
+                            engine.normalize_with(r"\unknownCmd", &strict),
+                            Err(Error::Parse(_))
+                        ));
+                        let result = engine
+                            .normalize_with_report(r"\mathbf{x}^2", &strict)
+                            .unwrap();
+                        assert_eq!(result.normalized, r"\mathbf { x } ^ { 2 }");
+                    }
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle.join().expect("worker thread should not panic");
+        }
+    }
 }
