@@ -33,7 +33,6 @@
 //! The serializer never repairs spacing with a post-pass string replacement.
 
 use crate::{argument_delimiters::ContentBoundary, lexer::Token};
-use logos::Logos;
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, collections::HashMap, ops::Range};
 
@@ -2348,7 +2347,6 @@ fn delimiter_token(delimiter: &Delimiter) -> Option<Token<'_>> {
                 Token::RBracket => Token::RBracket,
                 Token::Prime(n) => Token::Prime(n),
                 Token::Whitespaces => Token::Whitespaces,
-                Token::Comment => Token::Comment,
                 Token::Char(c) => Token::Char(c),
             })
         }

@@ -1,4 +1,3 @@
-use logos::Logos;
 use texform_core::lexer::Token;
 
 #[test]
@@ -118,6 +117,25 @@ fn test_invalid_characters() {
     assert_eq!(lex.next(), Some(Ok(Token::Char('m'))));
     assert_eq!(lex.next(), Some(Err(())));
     assert_eq!(lex.next(), Some(Ok(Token::Char('n'))));
+
+    // Verify all invalid ASCII control characters advance by 1 byte each.
+    for byte in (0x00u8..=0x08)
+        .chain(std::iter::once(0x0B))
+        .chain(0x0E..=0x1F)
+        .chain(std::iter::once(0x7F))
+    {
+        let src = format!("a{}b", byte as char);
+        let items: Vec<_> = Token::lexer(&src).spanned().collect();
+        assert_eq!(
+            items,
+            vec![
+                (Ok(Token::Char('a')), 0..1),
+                (Err(()), 1..2),
+                (Ok(Token::Char('b')), 2..3),
+            ],
+            "invalid byte 0x{byte:02X}"
+        );
+    }
 }
 
 #[test]
@@ -133,14 +151,19 @@ fn test_prime_token() {
     let mut lex = Token::lexer("f'");
     assert_eq!(lex.next(), Some(Ok(Token::Char('f'))));
     assert_eq!(lex.next(), Some(Ok(Token::Prime(1))));
+    assert_eq!(lex.next(), None);
 
     let mut lex = Token::lexer("f''");
     assert_eq!(lex.next(), Some(Ok(Token::Char('f'))));
     assert_eq!(lex.next(), Some(Ok(Token::Prime(2))));
+    assert_eq!(lex.next(), None);
 
-    let mut lex = Token::lexer("f'");
-    assert_eq!(lex.next(), Some(Ok(Token::Char('f'))));
-    assert_eq!(lex.next(), Some(Ok(Token::Prime(1))));
+    // Unicode right single quotation mark (U+2019) alone and mixed with ASCII `'`.
+    let items: Vec<_> = Token::lexer("f\u{2019}'\u{2019}").spanned().collect();
+    assert_eq!(
+        items,
+        vec![(Ok(Token::Char('f')), 0..1), (Ok(Token::Prime(3)), 1..8),]
+    );
 }
 
 #[test]
@@ -179,6 +202,10 @@ fn comment_stops_at_carriage_return() {
     assert_eq!(lex.next(), Some(Ok(Token::Char('x'))));
     assert_eq!(lex.next(), Some(Ok(Token::Char('t'))));
     assert_eq!(lex.next(), None);
+
+    // Consecutive comment lines and comment ending at EOF.
+    let items: Vec<_> = Token::lexer("%first\n%second\r\na%eof").spanned().collect();
+    assert_eq!(items, vec![(Ok(Token::Char('a')), 16..17)]);
 }
 
 #[test]
@@ -188,10 +215,34 @@ fn test_nbsp_whitespace() {
     assert_eq!(lex.next(), Some(Ok(Token::Whitespaces)));
     assert_eq!(lex.next(), Some(Ok(Token::Char('b'))));
 
-    let mut lex = Token::lexer("a \u{00A0}\t b");
-    assert_eq!(lex.next(), Some(Ok(Token::Char('a'))));
-    assert_eq!(lex.next(), Some(Ok(Token::Whitespaces)));
-    assert_eq!(lex.next(), Some(Ok(Token::Char('b'))));
+    let items: Vec<_> = Token::lexer("a \u{00A0}\t b").spanned().collect();
+    assert_eq!(
+        items,
+        vec![
+            (Ok(Token::Char('a')), 0..1),
+            (Ok(Token::Whitespaces), 1..6),
+            (Ok(Token::Char('b')), 6..7),
+        ]
+    );
+
+    let items: Vec<_> = Token::lexer("\u{00A0} \u{00A0}x").spanned().collect();
+    assert_eq!(
+        items,
+        vec![(Ok(Token::Whitespaces), 0..5), (Ok(Token::Char('x')), 5..6),]
+    );
+}
+
+#[test]
+fn multibyte_utf8_characters_and_control_symbols() {
+    let items: Vec<_> = Token::lexer("é∑\\é").spanned().collect();
+    assert_eq!(
+        items,
+        vec![
+            (Ok(Token::Char('é')), 0..2),
+            (Ok(Token::Char('∑')), 2..5),
+            (Ok(Token::ControlSeq("é")), 5..8),
+        ]
+    );
 }
 
 #[test]

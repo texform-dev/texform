@@ -10,7 +10,6 @@ use crate::ast::{
 use crate::knowledge::{ArgForm, ArgSpec, CommandKind, DelimiterToken, ParsedArgSpec, ValueKind};
 use crate::lexer::{Token, is_whitespace_char};
 use crate::parse::KnowledgeBase;
-use logos::Logos;
 
 use super::NodeSlot;
 

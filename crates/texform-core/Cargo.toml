@@ -8,7 +8,6 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-logos.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
 slotmap.workspace = true

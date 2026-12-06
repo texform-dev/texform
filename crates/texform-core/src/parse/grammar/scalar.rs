@@ -1,7 +1,6 @@
 //! Pure cursor/slice scalar argument parsers, lightweight token serialization
 //! (without `SourceMap`), and [`validate_scalar_argument`].
 
-use logos::Logos;
 use texform_interface::syntax_node::{ArgumentValue, ContentMode, Delimiter};
 
 use crate::column_parser::parse_column_template;
@@ -101,7 +100,6 @@ pub(super) fn tokens_to_string(tokens: &[Token<'_>]) -> String {
             Token::LBrace => out.push('{'),
             Token::RBrace => out.push('}'),
             Token::Whitespaces => out.push(' '),
-            Token::Comment => {}
         }
     }
     out
@@ -112,8 +110,7 @@ pub(super) fn tokens_to_string(tokens: &[Token<'_>]) -> String {
 #[inline]
 pub(super) fn is_trimmed_empty(tokens: &[Token<'_>]) -> bool {
     tokens.iter().all(|tok| {
-        matches!(tok, Token::Whitespaces | Token::Comment)
-            || matches!(tok, Token::Char(c) if c.is_whitespace())
+        matches!(tok, Token::Whitespaces) || matches!(tok, Token::Char(c) if c.is_whitespace())
     })
 }
 
