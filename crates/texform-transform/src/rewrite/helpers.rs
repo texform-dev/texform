@@ -74,7 +74,7 @@ pub fn star_slot(value: bool) -> ArgumentSlot {
 /// Creates a known command node with no arguments.
 pub fn bare_command_node(name: &str) -> Node {
     Node::Command {
-        name: crate::ast::AstStr::from(name),
+        name: name.into(),
         args: Vec::new(),
         known: true,
     }
@@ -91,7 +91,7 @@ pub fn prefix_command_node(
         }
     }
     Node::Command {
-        name: crate::ast::AstStr::from(record.name),
+        name: record.name.into(),
         args,
         known: true,
     }

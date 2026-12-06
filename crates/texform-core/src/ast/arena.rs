@@ -1,5 +1,6 @@
 //! Generation-checked arena storage, compact parent links, and buffer pooling for [`Ast`].
 
+use super::SymbolSet;
 use std::num::NonZeroU32;
 
 use super::types::{
@@ -255,6 +256,8 @@ pub struct Ast {
     /// Monotonic bitmask of node kinds ever inserted into this AST. Used for
     /// O(1) negative phase skipping in the transform pipeline.
     pub(super) summary_flags: u16,
+    symbols: SymbolSet,
+    custom_names: bool,
     pub(super) root: NodeId,
     pub(super) child_vec_pool: VecPool<NodeId>,
     pub(super) arg_vec_pool: VecPool<ArgumentSlot>,
@@ -294,6 +297,8 @@ impl Ast {
             live_count: 1,
             detached_count: 0,
             summary_flags: 0,
+            symbols: Default::default(),
+            custom_names: false,
             root: NodeId { index: 0, version },
             child_vec_pool: VecPool::default(),
             arg_vec_pool: VecPool::default(),
@@ -370,6 +375,8 @@ impl Ast {
             live_count: 0,
             detached_count: 0,
             summary_flags: 0,
+            symbols: Default::default(),
+            custom_names: false,
             root: NodeId {
                 index: 0,
                 version: NonZeroU32::MIN,
@@ -396,12 +403,35 @@ impl Ast {
         self.live_count = 0;
         self.detached_count = 0;
         self.summary_flags = 0;
+        self.symbols = Default::default();
+        self.custom_names = false;
+    }
+
+    #[inline]
+    pub(super) fn record_node(&mut self, node: &Node) {
+        self.summary_flags |= node_summary_flags(node);
+        let name = match node {
+            Node::Command { name, .. }
+            | Node::Declarative { name, .. }
+            | Node::Environment { name, .. }
+            | Node::Infix { name, .. } => name,
+            _ => return,
+        };
+        match name.symbol() {
+            Some(id) => self.symbols.insert(id),
+            None => self.custom_names = true,
+        }
+    }
+
+    /// A negative result rules out a match even after detach, replace, or slot reuse.
+    pub fn may_contain_symbols(&self, symbols: &SymbolSet, custom: bool) -> bool {
+        self.symbols.intersects(symbols) || custom && self.custom_names
     }
 
     /// Allocate a raw arena slot without wiring parent links or detached flags.
     #[inline]
     pub(super) fn alloc_raw(&mut self, node: Node, detached: bool) -> NodeId {
-        self.summary_flags |= node_summary_flags(&node);
+        self.record_node(&node);
         let meta = if detached { DETACHED_ROOT_FLAG } else { 0 };
         if detached {
             self.detached_count += 1;
@@ -565,7 +595,7 @@ impl Ast {
     /// Parser fast path: append a childless node directly to the dense arena.
     #[inline]
     pub(crate) fn parser_alloc_leaf(&mut self, node: Node) -> NodeId {
-        self.summary_flags |= node_summary_flags(&node);
+        self.record_node(&node);
         assert!(
             self.slots.len() < FREE_LIST_END as usize,
             "AST node count exceeds u32::MAX - 1"

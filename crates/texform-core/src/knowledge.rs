@@ -34,7 +34,7 @@
 
 pub use crate::parse::{KnowledgeBase, KnowledgeBaseBuildError, KnowledgeBaseBuilder};
 
-use crate::ast::Node;
+use crate::ast::{Node, NodeName, SymbolId};
 use rustc_hash::{FxHashMap, FxHashSet};
 use texform_argspec::parse_arg_specs;
 use texform_interface::syntax_node::ContentMode;
@@ -132,16 +132,15 @@ pub struct Catalog {
     control_delimiter_idx_by_name: FxHashMap<&'static str, usize>,
     char_delimiter_idx_by_name: FxHashMap<&'static str, usize>,
     character_command_views: Vec<ActiveCommandRecord>,
-    active_command_idx_by_name: FxHashMap<&'static str, ActiveCommandSource>,
+    active_command_idx_by_name: FxHashMap<&'static str, (ActiveCommandSource, Option<SymbolId>)>,
     suppressed_command_names: FxHashSet<String>,
     envs: Vec<ActiveEnvironmentRecord>,
     env_idx_by_name: FxHashMap<&'static str, usize>,
     /// 256-bit Bloom filter over active `CommandKind::Infix` command names so
     /// the parser rejects non-infix control sequences without a hash lookup.
     infix_bloom: NameBloom,
-    /// 256-bit Bloom filter over active commands that declare at least one
-    /// non-required argument slot and can therefore capture a trailing sibling.
-    capturing_command_bloom: NameBloom,
+    capturing_symbols: Vec<bool>,
+    capturing_custom_names: FxHashSet<&'static str>,
 }
 
 /// Tracks whether the parser-facing active command for a name points to
@@ -168,7 +167,8 @@ impl Catalog {
             envs: Vec::new(),
             env_idx_by_name: FxHashMap::default(),
             infix_bloom: NameBloom::new(),
-            capturing_command_bloom: NameBloom::new(),
+            capturing_symbols: vec![false; SymbolId::COUNT],
+            capturing_custom_names: FxHashSet::default(),
         }
     }
 
@@ -214,21 +214,34 @@ impl Catalog {
     /// Fast negative filter for whether `name` may capture a trailing sibling
     /// via an omitted non-required argument slot.
     #[inline(always)]
-    pub fn may_capture_trailing(&self, name: &str) -> bool {
-        self.capturing_command_bloom.may_contain(name)
+    pub fn may_capture_trailing(&self, name: &NodeName) -> bool {
+        match name.symbol() {
+            Some(id) => self.capturing_symbols[id.index()],
+            None => self.capturing_custom_names.contains(name.as_str()),
+        }
     }
 
     #[inline]
     pub fn lookup_command(&self, name: &str) -> Option<&ActiveCommandRecord> {
+        self.command_with_symbol(name).map(|(record, _)| record)
+    }
+
+    #[inline]
+    pub(crate) fn command_with_symbol(
+        &self,
+        name: &str,
+    ) -> Option<(&ActiveCommandRecord, Option<SymbolId>)> {
         if !self.suppressed_command_names.is_empty() && self.suppressed_command_names.contains(name)
         {
             return None;
         }
 
-        match self.active_command_idx_by_name.get(name).copied()? {
-            ActiveCommandSource::Explicit(idx) => Some(&self.commands[idx]),
-            ActiveCommandSource::Character(idx) => Some(&self.character_command_views[idx]),
-        }
+        let (source, symbol) = *self.active_command_idx_by_name.get(name)?;
+        let record = match source {
+            ActiveCommandSource::Explicit(idx) => &self.commands[idx],
+            ActiveCommandSource::Character(idx) => &self.character_command_views[idx],
+        };
+        Some((record, symbol))
     }
 
     /// Look up only the explicit (non-character-derived) command for `name`.
@@ -257,7 +270,7 @@ impl Catalog {
         {
             return None;
         }
-        match self.active_command_idx_by_name.get(name).copied()? {
+        match self.active_command_idx_by_name.get(name)?.0 {
             ActiveCommandSource::Character(_) => self.lookup_character(name),
             ActiveCommandSource::Explicit(_) => None,
         }
@@ -431,16 +444,22 @@ impl Catalog {
     }
 
     fn set_active_command_source(&mut self, name: &'static str, source: ActiveCommandSource) {
+        let symbol = SymbolId::lookup(name);
         if let ActiveCommandSource::Explicit(idx) = source {
             let cmd = &self.commands[idx];
             if cmd.kind == CommandKind::Infix {
                 self.infix_bloom.insert(name);
             }
             if cmd.argspec.args.iter().any(|slot| !slot.required) {
-                self.capturing_command_bloom.insert(name);
+                if let Some(id) = symbol {
+                    self.capturing_symbols[id.index()] = true;
+                } else {
+                    self.capturing_custom_names.insert(name);
+                }
             }
         }
-        self.active_command_idx_by_name.insert(name, source);
+        self.active_command_idx_by_name
+            .insert(name, (source, symbol));
     }
 
     fn append_command_meta(&mut self, meta: ActiveCommandRecord) -> usize {

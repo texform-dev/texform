@@ -30,7 +30,9 @@
 
 mod arena;
 mod convert;
+mod symbols;
 mod types;
+pub use symbols::{NodeName, SymbolId, SymbolSet};
 
 use std::num::NonZeroU32;
 
@@ -949,7 +951,7 @@ impl Ast {
             }
         });
 
-        self.summary_flags |= node_summary_flags(&new_node);
+        self.record_node(&new_node);
         let was_detached = self.slots[id.index()].is_detached_root();
         let old_node = std::mem::replace(&mut self.slots[id.index()].node, new_node);
 

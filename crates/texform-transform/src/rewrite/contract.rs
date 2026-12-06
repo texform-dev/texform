@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 use rustc_hash::FxHashMap;
 
 use crate::ast::{Ast, Node};
-use crate::helpers::{BloomIndex, node_target_name};
+use crate::helpers::{SymbolIndex, node_target_name};
 use crate::parse::ParseContext;
 use crate::rewrite::rule::{RuleTargetKey, RuleTargetKind};
 
@@ -47,9 +47,9 @@ pub(super) fn index_eliminated_by_name(
 pub(crate) fn find_first_eliminated_violation(
     ast: &Ast,
     parse_ctx: &ParseContext,
-    eliminated: &BloomIndex<Vec<RuleTargetKey>>,
+    eliminated: &SymbolIndex<Vec<RuleTargetKey>>,
 ) -> Option<ContractViolation> {
-    if eliminated.is_empty() || !ast.may_have_command_like() {
+    if eliminated.is_empty() || !eliminated.may_match(ast) {
         return None;
     }
 
@@ -86,7 +86,7 @@ pub(crate) fn find_first_eliminated_violation(
 fn first_node_violation(
     node: &Node,
     parse_ctx: &ParseContext,
-    eliminated: &BloomIndex<Vec<RuleTargetKey>>,
+    eliminated: &SymbolIndex<Vec<RuleTargetKey>>,
 ) -> Option<ContractViolation> {
     let name = node_target_name(node)?;
     let candidates = eliminated.get(name)?;
@@ -118,11 +118,12 @@ pub fn collect_eliminated_violations(
             return;
         };
         let candidates = match &indexed {
-            Some(by_name) => by_name.get(name).map_or(&[][..], Vec::as_slice),
+            Some(by_name) => by_name.get(name.as_str()).map_or(&[][..], Vec::as_slice),
             None => eliminated_forms,
         };
         for &target in candidates {
-            if target.name == name && target_present_on_node(node, name, target, parse_ctx) {
+            if target.name == name.as_str() && target_present_on_node(node, name, target, parse_ctx)
+            {
                 violations.push(ContractViolation {
                     target,
                     node_name: Some(name.to_string()),
@@ -202,7 +203,7 @@ mod tests {
             },
         ];
 
-        let indexed = BloomIndex::from_map(index_eliminated_by_name(&targets));
+        let indexed = SymbolIndex::from_map(index_eliminated_by_name(&targets));
         let all_indexed = collect_eliminated_violations(&ast, &parse_ctx, &targets);
         let first = find_first_eliminated_violation(&ast, &parse_ctx, &indexed);
         assert_eq!(first, all_indexed.first().cloned());

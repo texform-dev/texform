@@ -2,59 +2,68 @@
 
 use rustc_hash::FxHashMap;
 
-use crate::ast::{Ast, Node, NodeId};
-use crate::knowledge::NameBloom;
+use crate::ast::{Ast, Node, NodeId, NodeName, SymbolId, SymbolSet};
 
-/// Name-keyed lookup map fronted by a [`NameBloom`] filter to reject absent
-/// names without hashing.
+/// Dense builtin dispatch with a sparse fallback for runtime names.
 #[derive(Clone, Debug)]
-pub(crate) struct BloomIndex<V> {
-    bloom: NameBloom,
-    map: FxHashMap<&'static str, V>,
+pub(crate) struct SymbolIndex<V> {
+    symbols: SymbolSet,
+    by_id: Vec<Option<std::num::NonZeroU16>>,
+    entries: Vec<V>,
+    custom: FxHashMap<&'static str, V>,
 }
 
-impl<V> BloomIndex<V> {
+impl<V> SymbolIndex<V> {
     pub(crate) fn from_map(map: FxHashMap<&'static str, V>) -> Self {
-        let mut bloom = NameBloom::new();
-        for &name in map.keys() {
-            bloom.insert(name);
+        let mut symbols = SymbolSet::default();
+        let mut by_id = vec![None; SymbolId::COUNT];
+        let mut custom = FxHashMap::default();
+        let mut entries = Vec::with_capacity(map.len());
+        for (name, value) in map {
+            if let Some(id) = SymbolId::lookup(name) {
+                symbols.insert(id);
+                entries.push(value);
+                by_id[id.index()] = std::num::NonZeroU16::new(
+                    u16::try_from(entries.len()).expect("builtin count fits u16"),
+                );
+            } else {
+                custom.insert(name, value);
+            }
         }
-        Self { bloom, map }
+        Self {
+            symbols,
+            by_id,
+            entries,
+            custom,
+        }
     }
 
-    #[inline]
+    pub(crate) fn may_match(&self, ast: &Ast) -> bool {
+        ast.may_contain_symbols(&self.symbols, !self.custom.is_empty())
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.entries.is_empty() && self.custom.is_empty()
     }
 
     #[inline]
-    pub(crate) fn get(&self, name: &str) -> Option<&V> {
-        if !self.bloom.may_contain(name) {
-            return None;
+    pub(crate) fn get(&self, name: &NodeName) -> Option<&V> {
+        match name.symbol() {
+            Some(id) => Some(&self.entries[usize::from(self.by_id[id.index()]?.get()) - 1]),
+            None => self.custom.get(name.as_str()),
         }
-        self.map.get(name)
-    }
-
-    #[inline]
-    pub(crate) fn contains(&self, name: &str) -> bool {
-        self.bloom.may_contain(name) && self.map.contains_key(name)
-    }
-
-    #[inline]
-    pub(crate) fn keys(&self) -> impl Iterator<Item = &&'static str> {
-        self.map.keys()
     }
 }
 
 /// Returns the command or environment name a rewrite rule or contract check
 /// can match on, or `None` for non-targetable node kinds.
 #[inline]
-pub(crate) fn node_target_name(node: &Node) -> Option<&str> {
+pub(crate) fn node_target_name(node: &Node) -> Option<&NodeName> {
     match node {
         Node::Command { name, .. }
         | Node::Infix { name, .. }
         | Node::Declarative { name, .. }
-        | Node::Environment { name, .. } => Some(name.as_str()),
+        | Node::Environment { name, .. } => Some(name),
         _ => None,
     }
 }

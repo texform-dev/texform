@@ -18,7 +18,7 @@ pub(super) fn following_character_atom(
             args,
             known: true,
         } if args.is_empty()
-            && command_records.iter().any(|record| record.name == name)
+            && command_records.iter().any(|record| record.name == name.as_str())
             && cx.lookup_character(name, ContentMode::Math).is_some() =>
         {
             Some(next)

@@ -50,7 +50,7 @@ use rustc_hash::FxHashMap;
 
 use crate::argument_capture::{AfterEnd, environment_captures_in, sequence_boundary_hazard};
 use crate::ast::{Argument, ArgumentValue, Ast, ContentMode, GroupKind, Node, NodeId, Slot};
-use crate::helpers::{BloomIndex, is_unknown_command};
+use crate::helpers::{SymbolIndex, is_unknown_command};
 use crate::parse::ParseContext;
 use crate::report::ReportRecorder;
 use crate::rewrite::helpers::mandatory_content_slot;
@@ -463,10 +463,10 @@ fn run_once(
     recorder: &mut ReportRecorder,
     scratch: &mut crate::engine::TransformScratch,
 ) -> (bool, bool, bool) {
-    if !ast.may_have_declarative() && !ast.may_have_command_like() && !ast.may_have_text() {
+    let tables = lookup_tables();
+    if !ast.may_have_declarative() && !ast.may_have_text() && !tables.prefixes.may_match(ast) {
         return (false, false, true);
     }
-    let tables = lookup_tables();
     let root = ast.root();
     let root_mode = ast.node(root).content_mode().unwrap_or(ContentMode::Math);
     let mut has_declaratives = false;
@@ -478,12 +478,12 @@ fn run_once(
     let _ = ast.try_for_each_reachable_node(|id, node| {
         match node {
             Node::Declarative { name, args }
-                if args.is_empty() && tables.declaratives.contains(name.as_str()) =>
+                if args.is_empty() && tables.declaratives.get(name).is_some() =>
             {
                 has_declaratives = true;
                 scratch.nodes_buf.push(id);
             }
-            Node::Command { name, .. } if tables.prefixes.contains(name.as_str()) => {
+            Node::Command { name, .. } if tables.prefixes.get(name).is_some() => {
                 scratch.nodes_buf.push(id);
             }
             Node::Text(text) if text_has_boundary_whitespace(text) => {
@@ -2768,8 +2768,8 @@ impl<T: 'static> ModeIndexedEntry<T> {
 }
 
 struct LookupTables {
-    declaratives: BloomIndex<ModeIndexedEntry<DeclarativeEntry>>,
-    prefixes: BloomIndex<ModeIndexedEntry<PrefixEntry>>,
+    declaratives: SymbolIndex<ModeIndexedEntry<DeclarativeEntry>>,
+    prefixes: SymbolIndex<ModeIndexedEntry<PrefixEntry>>,
     targets: FxHashMap<AttributeSet, &'static generated::AttributeTargetEntry>,
 }
 
@@ -2802,8 +2802,8 @@ fn lookup_tables() -> &'static LookupTables {
         }
 
         LookupTables {
-            declaratives: BloomIndex::from_map(declaratives),
-            prefixes: BloomIndex::from_map(prefixes),
+            declaratives: SymbolIndex::from_map(declaratives),
+            prefixes: SymbolIndex::from_map(prefixes),
             targets,
         }
     })
@@ -2841,7 +2841,10 @@ pub(crate) fn prefix_names() -> impl Iterator<Item = &'static str> {
 }
 
 #[inline]
-fn lookup_declarative(mode: ContentMode, name: &str) -> Option<&'static DeclarativeEntry> {
+fn lookup_declarative(
+    mode: ContentMode,
+    name: &crate::ast::NodeName,
+) -> Option<&'static DeclarativeEntry> {
     lookup_tables()
         .declaratives
         .get(name)
@@ -2855,7 +2858,7 @@ fn lookup_prefix_at(ast: &Ast, node_id: NodeId, mode: ContentMode) -> Option<&'s
     };
     lookup_tables()
         .prefixes
-        .get(name.as_str())
+        .get(name)
         .and_then(|slot| slot.get(mode))
 }
 
@@ -2903,14 +2906,14 @@ fn lookup_target(attr: Attr, value: AttrValue, mode: ContentMode) -> Option<&'st
 
 fn new_declarative_node(ast: &mut Ast, command: CommandRef) -> NodeId {
     ast.new_node(Node::Declarative {
-        name: crate::ast::AstStr::from(command.name),
+        name: command.name.into(),
         args: Vec::new(),
     })
 }
 
 fn new_wrapper_node(ast: &mut Ast, command: CommandRef, body: NodeId, mode: ContentMode) -> NodeId {
     ast.new_node(Node::Command {
-        name: crate::ast::AstStr::from(command.name),
+        name: command.name.into(),
         args: vec![mandatory_content_slot(body, mode)],
         known: true,
     })

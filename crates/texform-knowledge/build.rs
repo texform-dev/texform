@@ -334,6 +334,7 @@ fn generate_builtin_source(
         emit_package_module(&mut out, package, command_symbol_facades);
     }
 
+    emit_symbol_names(&mut out, packages);
     emit_package_name_enum(&mut out);
 
     out.push_str("pub static ALL_PACKAGES: &[BuiltinPackage] = &[\n");
@@ -352,6 +353,32 @@ fn generate_builtin_source(
     out.push_str("];\n");
 
     out
+}
+
+fn emit_symbol_names(out: &mut String, packages: &[BuiltinPackageSource]) {
+    let names: std::collections::BTreeSet<_> = packages
+        .iter()
+        .flat_map(|p| {
+            p.commands
+                .iter()
+                .map(|r| &r.name)
+                .chain(p.characters.iter().map(|r| &r.name))
+                .chain(p.environments.iter().map(|r| &r.name))
+                .chain(
+                    p.delimiters
+                        .iter()
+                        .filter(|r| r.is_control_sequence)
+                        .map(|r| &r.name),
+                )
+        })
+        .collect();
+    // Single-byte control symbols can be interned directly from their byte value.
+    let names: Vec<_> = (0..=127u8)
+        .map(|b| char::from(b).to_string())
+        .chain(names.into_iter().filter(|name| name.len() != 1).cloned())
+        .collect();
+    assert!(names.len() < u16::MAX as usize);
+    writeln!(out, "pub static SYMBOL_NAMES: &[&str] = &{:?};", names).unwrap();
 }
 
 fn emit_package_name_enum(out: &mut String) {

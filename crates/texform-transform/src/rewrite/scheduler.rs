@@ -38,7 +38,7 @@ pub(super) fn drive_fixed_point(
         });
     }
 
-    if !ast.may_have_command_like() {
+    if !plan.rules_by_name.may_match(ast) {
         recorder.record_rewrite_iterations(1);
         return Ok(RewriteOutcome {
             changed: false,
@@ -65,7 +65,7 @@ pub(super) fn drive_fixed_point(
         let mut match_count = 0usize;
         let mut first_match = None;
         let _ = ast.try_for_each_reachable_node(|id, node| {
-            if node_target_name(node).is_some_and(|name| rules_by_name.contains(name)) {
+            if node_target_name(node).is_some_and(|name| rules_by_name.get(name).is_some()) {
                 match_count += 1;
                 if match_count == 1 {
                     first_match = Some(id);

@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 
 use crate::config::BuildConfig;
-use crate::helpers::BloomIndex;
+use crate::helpers::SymbolIndex;
 use crate::parse::{ContentMode, MutationSummary, ParseContext};
 use crate::rewrite::registry;
 use crate::rewrite::rule::{
@@ -14,8 +14,8 @@ use crate::rewrite::rule::{
 pub struct Plan {
     rules: Vec<&'static dyn RewriteRule>,
     eliminated_forms: Vec<RuleTargetKey>,
-    pub(super) rules_by_name: BloomIndex<Vec<usize>>,
-    pub(super) eliminated_by_name: BloomIndex<Vec<RuleTargetKey>>,
+    pub(super) rules_by_name: SymbolIndex<Vec<usize>>,
+    pub(super) eliminated_by_name: SymbolIndex<Vec<RuleTargetKey>>,
     /// `true` iff every eliminated form name is also a trigger name in
     /// `rules_by_name`, allowing O(1) skip of final contract validation when
     /// Rewrite proved no trigger exists in the AST.
@@ -31,18 +31,16 @@ impl Plan {
 
     fn from_ordered_rules(rules: Vec<&'static dyn RewriteRule>) -> Self {
         let eliminated_forms = derive_eliminated_forms(rules.as_slice());
-        let eliminated_by_name =
-            BloomIndex::from_map(super::contract::index_eliminated_by_name(&eliminated_forms));
-        let rules_by_name =
-            BloomIndex::from_map(super::scheduler::index_rules_by_trigger_name(&rules));
+        let eliminated_by_name = super::contract::index_eliminated_by_name(&eliminated_forms);
+        let rules_by_name = super::scheduler::index_rules_by_trigger_name(&rules);
         let eliminated_subset_of_triggers = eliminated_by_name
             .keys()
-            .all(|name| rules_by_name.contains(name));
+            .all(|name| rules_by_name.contains_key(name));
         Self {
             rules,
             eliminated_forms,
-            rules_by_name,
-            eliminated_by_name,
+            rules_by_name: SymbolIndex::from_map(rules_by_name),
+            eliminated_by_name: SymbolIndex::from_map(eliminated_by_name),
             eliminated_subset_of_triggers,
         }
     }
@@ -55,7 +53,7 @@ impl Plan {
         self.eliminated_forms.as_slice()
     }
 
-    pub(crate) fn eliminated_by_name(&self) -> &BloomIndex<Vec<RuleTargetKey>> {
+    pub(crate) fn eliminated_by_name(&self) -> &SymbolIndex<Vec<RuleTargetKey>> {
         &self.eliminated_by_name
     }
 

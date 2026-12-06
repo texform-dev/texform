@@ -132,7 +132,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             let span = p.cursor.span_of_range(env_start_pos..p.cursor.pos());
             Ok(p.alloc_node(
                 Node::Environment {
-                    name,
+                    name: name.as_str().into(),
                     args: args.into_boxed_slice(),
                     known,
                     body,

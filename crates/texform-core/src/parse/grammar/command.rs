@@ -3,7 +3,7 @@
 
 use texform_interface::syntax_node::ContentMode;
 
-use crate::ast::{AstStr, Node, NodeId};
+use crate::ast::{Node, NodeId, NodeName};
 use crate::knowledge::{ArgSpec, CommandKind};
 use crate::lexer::Token;
 use crate::parse::diagnostics;
@@ -71,14 +71,21 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         }
 
         let mut is_infix = false;
-        if let Some(meta) = self.ctx.lookup_command(name, ContentMode::Math) {
+        if let Some((meta, symbol)) = self.ctx.math_catalog().command_with_symbol(name) {
             match meta.kind {
                 CommandKind::Declarative => {
-                    return self.parse_registered_command(name, head_span, meta.argspec.args, true);
+                    return self.parse_registered_command(
+                        name,
+                        symbol,
+                        head_span,
+                        meta.argspec.args,
+                        true,
+                    );
                 }
                 CommandKind::Prefix => {
                     return self.parse_registered_command(
                         name,
+                        symbol,
                         head_span,
                         meta.argspec.args,
                         false,
@@ -106,7 +113,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             self.cursor.bump();
             return Ok(self.alloc_leaf(
                 Node::Command {
-                    name: AstStr::from(name),
+                    name: name.into(),
                     args: Vec::new(),
                     known: true,
                 },
@@ -191,14 +198,21 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             return Ok(self.alloc_leaf(Node::Char(ch), head_span));
         }
 
-        if let Some(meta) = self.ctx.lookup_command(name, ContentMode::Text) {
+        if let Some((meta, symbol)) = self.ctx.text_catalog().command_with_symbol(name) {
             match meta.kind {
                 CommandKind::Declarative => {
-                    return self.parse_registered_command(name, head_span, meta.argspec.args, true);
+                    return self.parse_registered_command(
+                        name,
+                        symbol,
+                        head_span,
+                        meta.argspec.args,
+                        true,
+                    );
                 }
                 CommandKind::Prefix => {
                     return self.parse_registered_command(
                         name,
+                        symbol,
                         head_span,
                         meta.argspec.args,
                         false,
@@ -227,23 +241,25 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
     /// Parse a registered prefix or declarative command and its argument slots.
     fn parse_registered_command(
         &mut self,
-        name: &'src str,
+        spelling: &'src str,
+        symbol: Option<crate::ast::SymbolId>,
         head_span: Span,
         args_spec: &'static [ArgSpec],
         is_declarative: bool,
     ) -> PResult<NodeId> {
+        let name = NodeName::from_catalog(spelling, symbol);
         let cmd_start_pos = self.cursor.pos();
         self.cursor.bump();
 
         if args_spec.is_empty() {
             let node = if is_declarative {
                 Node::Declarative {
-                    name: AstStr::from(name),
+                    name,
                     args: Vec::new(),
                 }
             } else {
                 Node::Command {
-                    name: AstStr::from(name),
+                    name,
                     args: Vec::new(),
                     known: true,
                 }
@@ -254,7 +270,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         // `\\` is the only command whose optional `[...]` argument spacing
         // depends on the enclosing environment (`array`/`eqnarray`/`eqnarray*`).
         let allow_row_break_opt_space =
-            !is_declarative && name == "\\" && self.row_break_skips_spaces();
+            !is_declarative && spelling == "\\" && self.row_break_skips_spaces();
         let context_label = if is_declarative {
             "declarative command argument"
         } else {
@@ -266,13 +282,10 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
 
         let span = self.cursor.span_of_range(cmd_start_pos..self.cursor.pos());
         let node = if is_declarative {
-            Node::Declarative {
-                name: AstStr::from(name),
-                args,
-            }
+            Node::Declarative { name, args }
         } else {
             Node::Command {
-                name: AstStr::from(name),
+                name,
                 args,
                 known: true,
             }
@@ -291,7 +304,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         self.cursor.bump();
         Ok(self.alloc_leaf(
             Node::Command {
-                name: AstStr::from(name),
+                name: name.into(),
                 args: Vec::new(),
                 known: false,
             },

@@ -266,7 +266,7 @@ impl Ast {
                     converted_args.push(self.convert_argument_slot(slot));
                 }
                 Node::Command {
-                    name: AstStr::from(name.as_str()),
+                    name: name.as_str().into(),
                     args: converted_args,
                     known: *known,
                 }
@@ -284,7 +284,7 @@ impl Ast {
                 let left_id = self.convert_syntax_node(left);
                 let right_id = self.convert_syntax_node(right);
                 Node::Infix {
-                    name: AstStr::from(name.as_str()),
+                    name: name.as_str().into(),
                     args: ThinArgs::from_vec(converted_args),
                     left: left_id,
                     right: right_id,
@@ -296,7 +296,7 @@ impl Ast {
                     converted_args.push(self.convert_argument_slot(slot));
                 }
                 Node::Declarative {
-                    name: AstStr::from(name.as_str()),
+                    name: name.as_str().into(),
                     args: converted_args,
                 }
             }
@@ -316,7 +316,7 @@ impl Ast {
                     "Environment body must convert to a Group node"
                 );
                 Node::Environment {
-                    name: AstStr::from(name.as_str()),
+                    name: name.as_str().into(),
                     args: converted_args.into_boxed_slice(),
                     known: *known,
                     body: body_id,

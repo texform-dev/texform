@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use texform_interface::syntax_node::ContentMode;
 
-use crate::ast::{AstStr, GroupKind, Node, NodeId, ThinArgs};
+use crate::ast::{GroupKind, Node, NodeId, ThinArgs};
 use crate::knowledge::CommandKind;
 use crate::lexer::Token;
 use crate::parse::cursor::token_as_literal_char;
@@ -395,7 +395,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         let infix_span = Span::new(left_span.start, right_span.end);
         Ok(self.alloc_node(
             Node::Infix {
-                name: AstStr::from(name),
+                name: name.into(),
                 args: ThinArgs::from_vec(args),
                 left,
                 right,
@@ -501,7 +501,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                                         rel += len;
                                         let cmd = self.alloc_leaf(
                                             Node::Command {
-                                                name: AstStr::from("prime"),
+                                                name: "prime".into(),
                                                 args: Vec::new(),
                                                 known: prime_known,
                                             },

@@ -1,5 +1,6 @@
 //! AST value types, node kinds, and compact node payloads.
 
+use super::NodeName;
 use std::num::NonZeroU32;
 
 #[cfg(doc)]
@@ -362,7 +363,7 @@ pub enum Node {
     /// Prefix command with argument slots.
     Command {
         /// Command name without leading backslash
-        name: AstStr,
+        name: NodeName,
         /// Slots defined by the matched command spec
         args: Vec<ArgumentSlot>,
         /// Whether this name is present in the knowledge base.
@@ -371,7 +372,7 @@ pub enum Node {
     /// Infix command with explicit left and right operands.
     Infix {
         /// Command name without leading backslash
-        name: AstStr,
+        name: NodeName,
         /// Additional argument slots owned by the infix node
         args: ThinArgs,
         /// Left operand subtree
@@ -382,14 +383,14 @@ pub enum Node {
     /// Declarative command with explicit argument slots.
     Declarative {
         /// Command name without leading backslash
-        name: AstStr,
+        name: NodeName,
         /// Additional argument slots owned by the declarative node
         args: Vec<ArgumentSlot>,
     },
     /// Environment node whose body must always be a group.
     Environment {
         /// Environment name without `begin` / `end`
-        name: AstStr,
+        name: NodeName,
         /// Parsed argument slots attached to the environment
         args: Box<[ArgumentSlot]>,
         /// Whether this name is present in the knowledge base.
