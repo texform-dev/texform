@@ -2103,7 +2103,7 @@ fn emit(
     mode: ContentMode,
     pass: &mut Pass<'_>,
 ) -> Vec<NodeId> {
-    let mut leaves = if mode == ContentMode::Math {
+    let mut leaves = if mode == ContentMode::Math && ast.may_have_text() {
         split_math_whitespace(ast, leaves, pass)
     } else {
         leaves

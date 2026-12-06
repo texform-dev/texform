@@ -57,8 +57,13 @@ define_rule! {
                 return Ok(RuleEffect::Skipped);
             }
 
-            let mut run = Vec::new();
-            let mut current = Some(node_id);
+            let Some((second, kind)) = cx.ast.next_sibling(node_id).and_then(|id| {
+                small_spacer_kind(cx, id, true).map(|kind| (id, kind))
+            }) else {
+                return Ok(RuleEffect::Skipped);
+            };
+            let mut run = vec![(node_id, first), (second, kind)];
+            let mut current = cx.ast.next_sibling(second);
             while let Some(candidate) = current {
                 let Some(kind) = small_spacer_kind(cx, candidate, true) else {
                     break;

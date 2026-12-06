@@ -226,16 +226,16 @@ impl<T> VecPool<T> {
 
 #[inline]
 fn recycle_node_vecs(
-    node: &mut Node,
+    node: Node,
     child_pool: &mut VecPool<NodeId>,
     arg_pool: &mut VecPool<ArgumentSlot>,
 ) {
     match node {
-        Node::Root { children, .. } | Node::Group { children, .. } if children.capacity() > 0 => {
-            child_pool.put(std::mem::take(children), 64, 64);
+        Node::Root { children, .. } | Node::Group { children, .. } => {
+            child_pool.put(children, 64, 64);
         }
-        Node::Command { args, .. } | Node::Declarative { args, .. } if args.capacity() > 0 => {
-            arg_pool.put(std::mem::take(args), 16, 64);
+        Node::Command { args, .. } | Node::Declarative { args, .. } => {
+            arg_pool.put(args, 16, 64);
         }
         _ => {}
     }
@@ -331,8 +331,8 @@ impl Ast {
     }
 
     #[inline]
-    pub(super) fn recycle_discarded_node(&mut self, mut node: Node) {
-        recycle_node_vecs(&mut node, &mut self.child_vec_pool, &mut self.arg_vec_pool);
+    pub(super) fn recycle_discarded_node(&mut self, node: Node) {
+        recycle_node_vecs(node, &mut self.child_vec_pool, &mut self.arg_vec_pool);
     }
 
     /// Reset this AST to an empty tree with `mode`, retaining allocated arena
@@ -384,12 +384,8 @@ impl Ast {
     #[doc(hidden)]
     pub fn clear_for_pool(&mut self) {
         const MAX_RETAINED_SLOTS: usize = 4096;
-        for mut slot in self.slots.drain(..) {
-            recycle_node_vecs(
-                &mut slot.node,
-                &mut self.child_vec_pool,
-                &mut self.arg_vec_pool,
-            );
+        for slot in self.slots.drain(..) {
+            recycle_node_vecs(slot.node, &mut self.child_vec_pool, &mut self.arg_vec_pool);
         }
         self.parents.clear();
         if self.slots.capacity() > MAX_RETAINED_SLOTS {
