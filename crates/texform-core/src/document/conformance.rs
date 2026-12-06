@@ -315,10 +315,11 @@ pub(super) fn check_node<'a>(
                 return reject(Rule::ModeMismatch, "group mode differs from its context");
             }
             if let Node::Group {
-                kind: GroupKind::Delimited { left, right },
+                kind: GroupKind::Delimited(pair),
                 ..
             } = node
             {
+                let (left, right) = &**pair;
                 if mode != ContentMode::Math {
                     return reject(Rule::ModeMismatch, "delimited groups require math mode");
                 }
@@ -339,9 +340,8 @@ pub(super) fn check_node<'a>(
                 check_child(*id, *own, NodeSlot::Child(index))?;
             }
         }
-        Node::Command { name, args, .. }
-        | Node::Infix { name, args, .. }
-        | Node::Declarative { name, args } => {
+        Node::Command { name, .. } | Node::Infix { name, .. } | Node::Declarative { name, .. } => {
+            let args = node.arg_slots();
             let record = kb.lookup_command(name, mode);
             // The parser reads these names as syntax in the given mode, never
             // as a command node (a `begin` record applies only in text mode).
@@ -532,16 +532,16 @@ fn check_argument(
         (ArgumentKind::Mandatory, ArgForm::Standard) => spec.required,
         (ArgumentKind::Optional, ArgForm::Standard) => !spec.required,
         (ArgumentKind::Star, ArgForm::Star) | (ArgumentKind::Group, ArgForm::Group) => true,
-        (ArgumentKind::Until { close }, ArgForm::Until { close: expected }) => {
+        (ArgumentKind::Until(close), ArgForm::Until { close: expected }) => {
             matches_delimiter(close, expected)
         }
-        (ArgumentKind::Delimited { open, close }, ArgForm::Delimited { open: a, close: b }) => {
-            matches_delimiter(open, a) && matches_delimiter(close, b)
+        (ArgumentKind::Delimited(pair), ArgForm::Delimited { open: a, close: b }) => {
+            matches_delimiter(&pair.0, a) && matches_delimiter(&pair.1, b)
         }
-        (ArgumentKind::Paired { open, close }, ArgForm::Paired { pairs }) => {
+        (ArgumentKind::Paired(pair), ArgForm::Paired { pairs }) => {
             if !pairs
                 .iter()
-                .any(|(a, b)| matches_delimiter(open, a) && matches_delimiter(close, b))
+                .any(|(a, b)| matches_delimiter(&pair.0, a) && matches_delimiter(&pair.1, b))
             {
                 return reject(
                     Rule::PairedDelimiter,

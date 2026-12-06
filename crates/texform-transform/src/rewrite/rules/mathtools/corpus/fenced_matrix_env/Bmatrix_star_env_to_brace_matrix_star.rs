@@ -54,8 +54,8 @@ define_rule! {
                 node_id,
                 args,
                 body,
-                Delimiter::Control("{".to_string()),
-                Delimiter::Control("}".to_string()),
+                Delimiter::Control("{".into()),
+                Delimiter::Control("}".into()),
             );
             Ok(RuleEffect::Applied)
         }

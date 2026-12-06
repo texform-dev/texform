@@ -90,8 +90,8 @@ fn eval_body(
         return Ok(None);
     };
     match &arg.kind {
-        ArgumentKind::Paired { open, close }
-            if *open == Delimiter::Char('{') && *close == Delimiter::Char('}') =>
+        ArgumentKind::Paired(pair)
+            if pair.0 == Delimiter::Char('{') && pair.1 == Delimiter::Char('}') =>
         {
             match arg.value {
                 ArgumentValue::MathContent(body) => Ok(Some((body, Delimiter::None))),
@@ -100,12 +100,12 @@ fn eval_body(
                 ))),
             }
         }
-        ArgumentKind::Paired { open, close }
-            if *close == Delimiter::Char('|')
-                && (*open == Delimiter::Char('(') || *open == Delimiter::Char('[')) =>
+        ArgumentKind::Paired(pair)
+            if pair.1 == Delimiter::Char('|')
+                && (pair.0 == Delimiter::Char('(') || pair.0 == Delimiter::Char('[')) =>
         {
             match arg.value {
-                ArgumentValue::MathContent(body) => Ok(Some((body, open.clone()))),
+                ArgumentValue::MathContent(body) => Ok(Some((body, pair.0.clone()))),
                 _ => Err(cx.for_rule(rule).invalid_shape(format!(
                     "{subject} paired eval body should be math content"
                 ))),

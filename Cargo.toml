@@ -24,10 +24,10 @@ keywords = ["latex", "math", "parser", "formula", "normalization"]
 categories = ["parser-implementations", "text-processing", "mathematics"]
 
 [workspace.dependencies]
+ecow = "0.3"
 rustc-hash = "2"
 serde = { version = "1.0.216", features = ["derive"] }
 serde_yaml = "0.9.34"
-slotmap = "1.0.7"
 ariadne = "0.5"
 serde_json = "1.0"
 serde_path_to_error = "0.1"

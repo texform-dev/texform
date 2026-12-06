@@ -36,20 +36,20 @@ pub(super) fn fence_argument(
     let Some(argument) = slot else {
         return Ok(None);
     };
-    let (ArgumentKind::Delimited { open, close } | ArgumentKind::Paired { open, close }) =
-        &argument.kind
-    else {
+    let (ArgumentKind::Delimited(pair) | ArgumentKind::Paired(pair)) = &argument.kind else {
         return Err(scoped.invalid_shape(format!(
             "{subject} auto-sized argument should be a delimited slot"
         )));
     };
+    let (open, close) = &**pair;
     let ArgumentValue::MathContent(body) = argument.value else {
         return Err(scoped.invalid_shape(format!(
             "{subject} auto-sized argument should be math content"
         )));
     };
     let fence = |delimiter: &Delimiter| match delimiter {
-        Delimiter::Char(brace @ ('{' | '}')) => Delimiter::Control(brace.to_string()),
+        Delimiter::Char('{') => Delimiter::Control("{".into()),
+        Delimiter::Char('}') => Delimiter::Control("}".into()),
         other => other.clone(),
     };
     Ok(Some(FenceArgument {
@@ -75,10 +75,7 @@ pub(super) fn replace_with_fenced_operator(
     ast.append_cloned_math_content(&mut children, argument.body);
     let fence = ast.new_node(Node::Group {
         children,
-        kind: GroupKind::Delimited {
-            left: argument.left,
-            right: argument.right,
-        },
+        kind: GroupKind::delimited(argument.left, argument.right),
         mode: ContentMode::Math,
     });
     ast.replace_with_math_sequence_preserving_scripts(command, Vec::new(), operator, vec![fence]);

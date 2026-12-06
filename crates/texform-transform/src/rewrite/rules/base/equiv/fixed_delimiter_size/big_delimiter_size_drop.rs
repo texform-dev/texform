@@ -165,7 +165,7 @@ mod tests {
             vec![None],
             vec![Some(Argument::from_value(
                 ArgumentKind::Mandatory,
-                ArgumentValue::Dimension("1pt".to_string()),
+                ArgumentValue::Dimension("1pt".into()),
             ))],
         ];
 
@@ -178,7 +178,7 @@ mod tests {
         let parse_ctx = ParseContext::from_packages(&["base"]);
         let mut ast = Ast::new();
         let command = ast.new_node(Node::Command {
-            name: "big".to_string(),
+            name: "big".into(),
             args,
             known: true,
         });

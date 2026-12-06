@@ -14,8 +14,8 @@ pub(super) fn replace_with_fenced_smallmatrix_env(
 ) {
     let matrix_body = cx.ast.clone_subtree(body);
     let matrix = cx.ast.new_node(Node::Environment {
-        name: ams::env::SMALLMATRIX.name.to_string(),
-        args: Vec::new(),
+        name: ams::env::SMALLMATRIX.name.into(),
+        args: Box::default(),
         known: true,
         body: matrix_body,
     });
@@ -24,7 +24,7 @@ pub(super) fn replace_with_fenced_smallmatrix_env(
         node_id,
         Node::Group {
             children: vec![matrix],
-            kind: GroupKind::Delimited { left, right },
+            kind: GroupKind::delimited(left, right),
             mode: ContentMode::Math,
         },
     );

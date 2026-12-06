@@ -120,8 +120,8 @@ pub(super) fn replace_with_environment(
     let body = cx.ast.implicit_math_group(children);
     cx.ast.replace_node_drop_detached_children(node_id,
         Node::Environment {
-            name: target.name.to_string(),
-            args,
+            name: target.name.into(),
+            args: args.into_boxed_slice(),
             known: true,
             body,
         },
@@ -134,7 +134,7 @@ pub(super) fn linebreak_command() -> Node {
 
 pub(super) fn tag_command(tag: NodeId, star: bool) -> Node {
     Node::Command {
-        name: ams::cmd::TAG.name.to_string(),
+        name: ams::cmd::TAG.name.into(),
         args: vec![
             star_slot(star),
             crate::rewrite::helpers::mandatory_content_slot(tag, crate::ast::ContentMode::Text),

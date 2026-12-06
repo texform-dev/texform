@@ -43,8 +43,8 @@ define_rule! {
             cx.ast.replace_node(
                 node_id,
                 Node::Environment {
-                    name: mathtools::env::RCASES.name.to_string(),
-                    args: Vec::new(),
+                    name: mathtools::env::RCASES.name.into(),
+                    args: Box::default(),
                     known: true,
                     body,
                 },

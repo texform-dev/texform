@@ -47,9 +47,9 @@ pub(super) fn replace_with_bra(
         BraketSize::Auto | BraketSize::Middle => replace_with_delimited_group(
             cx,
             node_id,
-            Delimiter::Control("langle".to_string()),
+            Delimiter::Control("langle".into()),
             vec![body],
-            Delimiter::Control("vert".to_string()),
+            Delimiter::Control("vert".into()),
         ),
         BraketSize::Fixed => {
             let parts = fixed_parts(cx, body, control("vert"));
@@ -68,9 +68,9 @@ pub(super) fn replace_with_ket(
         BraketSize::Auto | BraketSize::Middle => replace_with_delimited_group(
             cx,
             node_id,
-            Delimiter::Control("vert".to_string()),
+            Delimiter::Control("vert".into()),
             vec![body],
-            Delimiter::Control("rangle".to_string()),
+            Delimiter::Control("rangle".into()),
         ),
         BraketSize::Fixed => {
             let parts = fixed_parts(cx, body, control("rangle"));
@@ -99,9 +99,9 @@ pub(super) fn replace_with_expectation_body(
         BraketSize::Auto | BraketSize::Middle => replace_with_delimited_group(
             cx,
             node_id,
-            Delimiter::Control("langle".to_string()),
+            Delimiter::Control("langle".into()),
             vec![body],
-            Delimiter::Control("rangle".to_string()),
+            Delimiter::Control("rangle".into()),
         ),
         BraketSize::Fixed => {
             let parts = fixed_parts(cx, body, control("rangle"));
@@ -185,10 +185,7 @@ fn replace_with_middle_group(cx: &mut RuleContext<'_>, node_id: NodeId, parts: &
     cx.ast.replace_node_drop_detached_children(node_id,
         Node::Group {
             children,
-            kind: GroupKind::Delimited {
-                left: Delimiter::Control("langle".to_string()),
-                right: Delimiter::Control("rangle".to_string()),
-            },
+            kind: GroupKind::delimited(Delimiter::Control("langle".into()), Delimiter::Control("rangle".into())),
             mode: ContentMode::Math,
         },
     );
@@ -201,17 +198,17 @@ fn replace_with_split_auto_angle_bar_parts(
 ) {
     let first = delimited_node(
         cx,
-        Delimiter::Control("langle".to_string()),
+        Delimiter::Control("langle".into()),
         parts[0],
-        Delimiter::Control("vert".to_string()),
+        Delimiter::Control("vert".into()),
     );
     let mut after = Vec::new();
     cx.ast.append_cloned_math_content(&mut after, parts[1]);
     let last = delimited_node(
         cx,
-        Delimiter::Control("vert".to_string()),
+        Delimiter::Control("vert".into()),
         parts[2],
-        Delimiter::Control("rangle".to_string()),
+        Delimiter::Control("rangle".into()),
     );
     after.push(cx.ast.new_node(last));
 
@@ -234,7 +231,7 @@ fn replace_with_delimited_group(
     cx.ast.replace_node_drop_detached_children(node_id,
         Node::Group {
             children,
-            kind: GroupKind::Delimited { left, right },
+            kind: GroupKind::delimited(left, right),
             mode: ContentMode::Math,
         },
     );
@@ -245,7 +242,7 @@ fn delimited_node(cx: &mut RuleContext<'_>, left: Delimiter, body: NodeId, right
     cx.ast.append_cloned_math_content(&mut children, body);
     Node::Group {
         children,
-        kind: GroupKind::Delimited { left, right },
+        kind: GroupKind::delimited(left, right),
         mode: ContentMode::Math,
     }
 }
@@ -282,10 +279,10 @@ fn fixed_parts(cx: &mut RuleContext<'_>, body: NodeId, close: Node) -> Vec<NodeI
 
 fn middle_vert() -> Node {
     Node::Command {
-        name: base::cmd::MIDDLE.name.to_string(),
+        name: base::cmd::MIDDLE.name.into(),
         args: vec![Some(crate::ast::Argument::from_value(
             ArgumentKind::Mandatory,
-            ArgumentValue::Delimiter(Delimiter::Control("vert".to_string())),
+            ArgumentValue::Delimiter(Delimiter::Control("vert".into())),
         ))],
         known: true,
     }

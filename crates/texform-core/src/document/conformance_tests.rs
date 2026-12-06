@@ -63,7 +63,7 @@ fn every_accepted_ascii_and_unicode_leaf_preserves_character_content() {
         .chain(['\u{2019}', '\u{a0}', '\u{2007}', '\u{3000}']);
     for c in chars {
         for mode in [ContentMode::Math, ContentMode::Text] {
-            for node in [Node::Char(c), Node::Text(c.to_string())] {
+            for node in [Node::Char(c), Node::Text(c.to_string().into())] {
                 let accepted = check_leaf(&node, mode, &kb).is_ok();
                 let forbidden_common = matches!(
                     c,
@@ -291,10 +291,10 @@ fn scalar_values_must_read_back_through_the_argument_parser() {
         ),
         (
             mandatory(ValueKind::Dimension),
-            V::Dimension(String::new()),
+            V::Dimension("".into()),
             false,
         ),
-        (nullable, V::Dimension(String::new()), true),
+        (nullable, V::Dimension("".into()), true),
         (
             mandatory(ValueKind::Integer),
             V::Integer("-12".into()),
@@ -322,7 +322,7 @@ fn scalar_values_must_read_back_through_the_argument_parser() {
             V::CSName("sec:intro".into()),
             true,
         ),
-        (mandatory(ValueKind::CSName), V::CSName(String::new()), true),
+        (mandatory(ValueKind::CSName), V::CSName("".into()), true),
         (
             mandatory(ValueKind::CSName),
             V::CSName("\\bad".into()),
@@ -358,7 +358,7 @@ fn scalar_values_must_read_back_through_the_argument_parser() {
         ),
         (
             mandatory(ValueKind::ControlSequence),
-            V::ControlSequence(String::new()),
+            V::ControlSequence("".into()),
             false,
         ),
         (mandatory(ValueKind::Real), V::Real("-.5".into()), true),
@@ -396,10 +396,8 @@ fn local_rules_report_stable_codes() {
         mode: Math,
         kind,
     };
-    let unregistered_delimiter = GroupKind::Delimited {
-        left: Delimiter::Control("notadelimiter".into()),
-        right: Delimiter::None,
-    };
+    let unregistered_delimiter =
+        GroupKind::delimited(Delimiter::Control("notadelimiter".into()), Delimiter::None);
     let error = Node::Error {
         message: "error".into(),
         snippet: "?".into(),
@@ -464,10 +462,7 @@ fn argument_slots_follow_the_signature() {
     let one = || ArgumentValue::Integer("1".into());
     let pair = |open, close| {
         slot(
-            ArgumentKind::Paired {
-                open: Delimiter::Char(open),
-                close: Delimiter::Char(close),
-            },
+            ArgumentKind::Paired(Box::new((Delimiter::Char(open), Delimiter::Char(close)))),
             one(),
         )
     };
@@ -545,7 +540,7 @@ fn local_checks_reject_illegal_script_and_body_shapes() {
         (
             Node::Environment {
                 name: "unknownenv".into(),
-                args: vec![],
+                args: Box::default(),
                 known: false,
                 body: scripted,
             },

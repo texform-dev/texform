@@ -513,7 +513,7 @@ fn governing_declaratives(ast: &Ast, ch: char) -> Vec<String> {
         let enclosing = edges[..position]
             .iter()
             .filter_map(|(id, _)| match ast.node(*id) {
-                Node::Declarative { name, .. } => Some(name.clone()),
+                Node::Declarative { name, .. } => Some(name.as_str().to_owned()),
                 _ => None,
             });
         chain.splice(0..0, enclosing);

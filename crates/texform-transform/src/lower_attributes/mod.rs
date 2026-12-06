@@ -2458,11 +2458,11 @@ fn push_split_text_boundary_whitespace(
 
     pass.mark_changed();
     if let Some(leading) = leading {
-        out.push(ast.new_node(Node::Text(leading)));
+        out.push(ast.new_node(Node::Text(leading.into())));
     }
-    out.push(ast.new_node(Node::Text(middle)));
+    out.push(ast.new_node(Node::Text(middle.into())));
     if let Some(trailing) = trailing {
-        out.push(ast.new_node(Node::Text(trailing)));
+        out.push(ast.new_node(Node::Text(trailing.into())));
     }
     ast.remove_detached(node);
 }
@@ -2636,14 +2636,14 @@ fn lookup_target(attr: Attr, value: AttrValue, mode: ContentMode) -> Option<&'st
 
 fn new_declarative_node(ast: &mut Ast, command: CommandRef) -> NodeId {
     ast.new_node(Node::Declarative {
-        name: command.name.to_string(),
+        name: command.name.into(),
         args: Vec::new(),
     })
 }
 
 fn new_wrapper_node(ast: &mut Ast, command: CommandRef, body: NodeId, mode: ContentMode) -> NodeId {
     ast.new_node(Node::Command {
-        name: command.name.to_string(),
+        name: command.name.into(),
         args: vec![mandatory_content_slot(body, mode)],
         known: true,
     })

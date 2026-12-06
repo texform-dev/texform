@@ -439,7 +439,7 @@ impl<'a> RuleContext<'a> {
                 name, args, body, ..
             } if name == record.name => Some(EnvironmentView {
                 name: name.as_str(),
-                args: args.as_slice(),
+                args,
                 body: *body,
             }),
             _ => None,
@@ -562,7 +562,7 @@ mod tests {
         ));
         let mandatory_dimension = Some(Argument::from_value(
             ArgumentKind::Mandatory,
-            ArgumentValue::Dimension("1pt".to_string()),
+            ArgumentValue::Dimension("1pt".into()),
         ));
 
         for slot in [&None, &optional_delimiter, &mandatory_dimension] {

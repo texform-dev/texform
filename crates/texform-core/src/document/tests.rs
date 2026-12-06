@@ -8,8 +8,8 @@ impl Document {
         ast.assert_invariants();
         Document {
             ast,
-            spans: SecondaryMap::new(),
-            detached_modes: SecondaryMap::new(),
+            spans: NodeMap::new(),
+            detached_modes: NodeMap::new(),
             has_errors: false,
             id: next_document_id(),
             knowledge_base: KnowledgeBase::default(),
@@ -23,8 +23,8 @@ impl Document {
         let has_errors = ast.contains_error();
         Document {
             ast,
-            spans: SecondaryMap::new(),
-            detached_modes: SecondaryMap::new(),
+            spans: NodeMap::new(),
+            detached_modes: NodeMap::new(),
             has_errors,
             id: next_document_id(),
             knowledge_base: KnowledgeBase::default(),
@@ -418,8 +418,8 @@ mod behavior {
     fn read_only_editing_checks_precede_invalid_node_checks() {
         let mut read_only = Document::from_ast_with_errors_for_test(|ast| {
             let err = ast.new_node(Node::Error {
-                message: "bad".to_string(),
-                snippet: "x".to_string(),
+                message: "bad".into(),
+                snippet: "x".into(),
             });
             ast.append_child(ast.root(), err);
         });
@@ -480,8 +480,8 @@ mod behavior {
     fn error_tree_is_read_only() {
         let doc = Document::from_ast_with_errors_for_test(|ast| {
             let err = ast.new_node(Node::Error {
-                message: "bad".to_string(),
-                snippet: "x".to_string(),
+                message: "bad".into(),
+                snippet: "x".into(),
             });
             ast.append_child(ast.root(), err);
         });

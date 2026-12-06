@@ -143,7 +143,7 @@ fn test_command_arg_slots_keep_non_content_values_out_of_tree_edges() {
     ast.assert_invariants();
 
     let command = ast.new_node(Node::Command {
-        name: "probe".to_string(),
+        name: "probe".into(),
         args: vec![
             Some(Argument {
                 kind: ArgumentKind::Star,
@@ -155,7 +155,7 @@ fn test_command_arg_slots_keep_non_content_values_out_of_tree_edges() {
             Some(Argument {
                 kind: ArgumentKind::Optional,
                 no_leading_space: false,
-                value: ArgumentValue::Dimension("1em".to_string()),
+                value: ArgumentValue::Dimension("1em".into()),
             }),
         ],
         known: true,
@@ -179,7 +179,7 @@ fn test_command_arg_slots_keep_non_content_values_out_of_tree_edges() {
     let dimension = slots[3]
         .as_ref()
         .unwrap_or_else(|| panic!("Expected dimension slot to be present"));
-    assert_eq!(dimension.value, ArgumentValue::Dimension("1em".to_string()));
+    assert_eq!(dimension.value, ArgumentValue::Dimension("1em".into()));
 
     assert_eq!(ast.edges(command), vec![(group, Slot::Argument(2))]);
     assert_eq!(
@@ -209,12 +209,12 @@ fn test_command_arg_slots_keep_scalar_variants_opaque() {
     ast.append_child(content, x);
 
     let command = ast.new_node(Node::Command {
-        name: "probe".to_string(),
+        name: "probe".into(),
         args: vec![
             Some(Argument {
                 kind: ArgumentKind::Optional,
                 no_leading_space: false,
-                value: ArgumentValue::Integer("12".to_string()),
+                value: ArgumentValue::Integer("12".into()),
             }),
             Some(Argument {
                 kind: ArgumentKind::Mandatory,
@@ -248,7 +248,7 @@ fn test_replace_node_reuses_children_and_detaches_removed_subtrees() {
     ast.assert_invariants();
 
     let command = ast.new_node(Node::Command {
-        name: "pair".to_string(),
+        name: "pair".into(),
         args: vec![
             content_arg(ArgumentKind::Mandatory, lhs),
             content_arg(ArgumentKind::Mandatory, rhs),
@@ -342,7 +342,7 @@ fn test_remove_node_deletes_attached_subtree() {
     ast.assert_invariants();
 
     let frac = ast.new_node(Node::Command {
-        name: "frac".to_string(),
+        name: "frac".into(),
         args: vec![
             content_arg(ArgumentKind::Mandatory, numerator),
             content_arg(ArgumentKind::Mandatory, denominator),
@@ -390,7 +390,7 @@ fn test_detach_rejects_non_group_child_nodes() {
 
     let arg = explicit_group(&mut ast, ContentMode::Math);
     let command = ast.new_node(Node::Command {
-        name: "cmd".to_string(),
+        name: "cmd".into(),
         args: vec![content_arg(ArgumentKind::Mandatory, arg)],
         known: true,
     });
@@ -426,8 +426,8 @@ fn test_environment_body_must_be_group() {
     ast.assert_invariants();
 
     let _ = ast.new_node(Node::Environment {
-        name: "aligned".to_string(),
-        args: vec![],
+        name: "aligned".into(),
+        args: Box::default(),
         known: true,
         body,
     });

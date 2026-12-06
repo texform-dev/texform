@@ -63,8 +63,8 @@ define_rule! {
             cx.ast.replace_node(
                 node_id,
                 Node::Environment {
-                    name: ams::env::MATRIX.name.to_string(),
-                    args: Vec::new(),
+                    name: ams::env::MATRIX.name.into(),
+                    args: Box::default(),
                     known: true,
                     body,
                 },

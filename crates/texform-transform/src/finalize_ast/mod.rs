@@ -159,13 +159,7 @@ fn is_text_content_argument(ast: &Ast, node: NodeId) -> bool {
         return false;
     };
 
-    let args = match ast.node(parent) {
-        Node::Command { args, .. }
-        | Node::Infix { args, .. }
-        | Node::Declarative { args, .. }
-        | Node::Environment { args, .. } => args,
-        _ => return false,
-    };
+    let args = ast.arg_slots(parent);
 
     matches!(
         args.get(index).and_then(|arg| arg.as_ref()),
@@ -293,7 +287,7 @@ fn normalize_text_sequences(ast: &mut Ast, parent: NodeId, recorder: &mut Report
             continue;
         }
 
-        next_children.push(ast.new_node(Node::Text(normalized)));
+        next_children.push(ast.new_node(Node::Text(normalized.into())));
         recorder.record_text_normalization();
         changed = true;
         index = run_end;
@@ -352,7 +346,7 @@ fn normalize_text_content_slot(ast: &mut Ast, node: NodeId, recorder: &mut Repor
         return false;
     }
 
-    ast.replace_node(node, Node::Text(normalized));
+    ast.replace_node(node, Node::Text(normalized.into()));
     recorder.record_text_normalization();
     true
 }

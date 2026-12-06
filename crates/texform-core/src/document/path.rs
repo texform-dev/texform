@@ -188,13 +188,7 @@ impl Document {
     /// Audit the root-reachable document without changing it.
     #[doc(hidden)]
     pub fn __validate_conformance(&self) -> Result<(), ConformanceError> {
-        conformance::check_tree(
-            &self.ast,
-            self.ast.root(),
-            self.root_mode(),
-            &self.knowledge_base,
-            "root",
-        )
+        __validate_ast_conformance(&self.ast, &self.knowledge_base)
     }
 
     pub(super) fn debug_assert_conformance(&self) {
@@ -203,7 +197,7 @@ impl Document {
             if let Err(error) = self.__validate_conformance() {
                 panic!("document failed conformance: {error}");
             }
-            for (id, mode) in &self.detached_modes {
+            for (id, mode) in self.detached_modes.iter() {
                 assert!(
                     self.ast.is_detached_root(id),
                     "only detached roots record a context mode"
@@ -216,6 +210,20 @@ impl Document {
             }
         }
     }
+}
+
+/// Audit a root-reachable [`Ast`] against `kb` without constructing a [`Document`].
+#[doc(hidden)]
+pub fn __validate_ast_conformance(
+    ast: &Ast,
+    kb: &crate::parse::KnowledgeBase,
+) -> Result<(), ConformanceError> {
+    let root = ast.root();
+    let mode = ast
+        .node(root)
+        .content_mode()
+        .expect("AST root must carry a content mode");
+    conformance::check_tree(ast, root, mode, kb, "root")
 }
 
 /// Path of `id` inside the subtree rooted at `top`, which is named `label`.

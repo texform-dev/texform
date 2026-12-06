@@ -1,21 +1,91 @@
-//! AST value types, node kinds, and node payloads.
+//! AST value types, node kinds, and compact node payloads.
 
-use slotmap::new_key_type;
+use std::num::NonZeroU32;
+
 #[cfg(doc)]
 use texform_interface::syntax_node::SyntaxNode;
 
 #[cfg(doc)]
 use super::Ast;
+use super::arena::{
+    AST_FLAG_BRACE_GROUP, AST_FLAG_COMMAND_LIKE, AST_FLAG_DECLARATIVE, AST_FLAG_OMITTED_SLOT,
+    AST_FLAG_PRIME, AST_FLAG_TEXT,
+};
 
+/// Compact inline-first UTF-8 string for AST identifiers and short scalars.
+///
+/// Strings up to 15 bytes are stored inline inside `EcoString`'s 16-byte layout
+/// with zero heap allocation, and longer strings share reference-counted storage.
+pub type AstStr = ecow::EcoString;
+
+const _: () = assert!(std::mem::size_of::<AstStr>() == 16);
 /// Re-exported content mode shared with parser syntax nodes.
 ///
 /// Keeping a single definition avoids duplicate `Math` / `Text` enums drifting
 /// apart across parsing and transform stages.
 pub use texform_interface::syntax_node::ContentMode;
 
-new_key_type! {
-    /// Stable arena key for a node owned by [`Ast`].
-    pub struct NodeId;
+/// Returns `true` when an argument slot represents an omitted argument
+/// (`None` or an unset star slot).
+#[inline]
+pub fn arg_slot_is_omitted(slot: &ArgumentSlot) -> bool {
+    match slot {
+        None => true,
+        Some(arg) => arg.kind == ArgumentKind::Star && arg.value == ArgumentValue::Boolean(false),
+    }
+}
+
+#[inline]
+pub(super) fn node_summary_flags(node: &Node) -> u16 {
+    let (base, args): (u16, &[ArgumentSlot]) = match node {
+        Node::Text(_) => return AST_FLAG_TEXT,
+        Node::Prime { .. } => return AST_FLAG_PRIME,
+        Node::Group {
+            kind: GroupKind::Explicit | GroupKind::Implicit,
+            ..
+        } => return AST_FLAG_BRACE_GROUP,
+        Node::Infix { .. }
+        | Node::Command { known: false, .. }
+        | Node::Environment { known: false, .. } => return AST_FLAG_COMMAND_LIKE,
+        Node::Command { args, .. } => (AST_FLAG_COMMAND_LIKE, args),
+        Node::Environment { args, .. } => (AST_FLAG_COMMAND_LIKE, args),
+        Node::Declarative { args, .. } => (AST_FLAG_DECLARATIVE | AST_FLAG_COMMAND_LIKE, args),
+        Node::Char(_)
+        | Node::ActiveSpace
+        | Node::AlignmentTab
+        | Node::Scripted { .. }
+        | Node::Error { .. }
+        | Node::Root { .. }
+        | Node::Group { .. } => return 0,
+    };
+    if args.last().is_some_and(arg_slot_is_omitted) {
+        base | AST_FLAG_OMITTED_SLOT
+    } else {
+        base
+    }
+}
+
+/// Stable arena key for a node owned by [`Ast`].
+///
+/// Uses a dense `u32` slot index paired with a `NonZeroU32` generation counter
+/// so `Option<NodeId>` stays 8 bytes via niche optimization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NodeId {
+    pub(super) index: u32,
+    pub(super) version: NonZeroU32,
+}
+
+impl NodeId {
+    /// Dense slot index within the owning [`Ast`] arena.
+    #[inline(always)]
+    pub fn index(self) -> usize {
+        self.index as usize
+    }
+
+    #[inline(always)]
+    pub(crate) fn version(self) -> NonZeroU32 {
+        self.version
+    }
 }
 
 /// Upward edge metadata for a node that is currently attached to a parent.
@@ -87,13 +157,8 @@ pub enum Delimiter {
     None,
     /// Single-character delimiter such as `(`, `)` or `|`
     Char(char),
-    // The AST keeps this owned so future transforms are not restricted to
-    // interned or static control names.
     /// Control-sequence delimiter such as `\langle` or `\rbrace`
-    ///
-    /// This is intentionally owned `String` data even though the parser stores
-    /// `&'static str`, because transforms may synthesize non-static names.
-    Control(String),
+    Control(AstStr),
 }
 
 /// Grouping form and construction history.
@@ -109,9 +174,17 @@ pub enum GroupKind {
     /// Implicit synthetic group used by normalization or parser folding
     Implicit,
     /// Delimited group such as `\left( ... \right)`
-    Delimited { left: Delimiter, right: Delimiter },
+    Delimited(Box<(Delimiter, Delimiter)>),
     /// Inline math segment inside text mode: `$...$`
     InlineMath,
+}
+
+impl GroupKind {
+    /// Construct a [`GroupKind::Delimited`] variant.
+    #[inline]
+    pub fn delimited(left: Delimiter, right: Delimiter) -> Self {
+        Self::Delimited(Box::new((left, right)))
+    }
 }
 
 /// Argument slot kind preserved from xparse-aware parsing.
@@ -126,11 +199,11 @@ pub enum ArgumentKind {
     /// Required braced-group form
     Group,
     /// Required argument ending at a control-word terminator (`u{\name}`)
-    Until { close: Delimiter },
+    Until(Box<Delimiter>),
     /// Delimited argument with a matched open / close pair
-    Delimited { open: Delimiter, close: Delimiter },
+    Delimited(Box<(Delimiter, Delimiter)>),
     /// Paired-candidate argument that records the matched delimiters
-    Paired { open: Delimiter, close: Delimiter },
+    Paired(Box<(Delimiter, Delimiter)>),
 }
 
 /// Parsed argument payload.
@@ -148,19 +221,19 @@ pub enum ArgumentValue {
     /// Parsed delimiter value
     Delimiter(Delimiter),
     /// Name without control sequences, such as a label key or color name
-    CSName(String),
+    CSName(AstStr),
     /// One control sequence including its leading backslash
-    ControlSequence(String),
+    ControlSequence(AstStr),
     /// Raw dimension string
-    Dimension(String),
+    Dimension(AstStr),
     /// Raw integer string
-    Integer(String),
+    Integer(AstStr),
     /// Raw unitless decimal string
-    Real(String),
+    Real(AstStr),
     /// Raw key-value string
-    KeyVal(String),
+    KeyVal(AstStr),
     /// Parsed column specification
-    Column(String),
+    Column(AstStr),
     /// Boolean value, primarily used for star slots
     Boolean(bool),
 }
@@ -204,6 +277,69 @@ impl ArgumentValue {
 /// `None` means the slot exists in the spec but was not supplied in source.
 pub type ArgumentSlot = Option<Argument>;
 
+/// 8-byte optional argument list used on [`Node::Infix`] so `Node` stays 48 bytes.
+///
+/// Empty argument lists (the common case for `\over`, `\atop`, `\choose`) require
+/// zero heap allocation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(clippy::box_collection)]
+pub struct ThinArgs(Option<Box<Vec<ArgumentSlot>>>);
+
+impl ThinArgs {
+    #[inline]
+    pub const fn new() -> Self {
+        Self(None)
+    }
+
+    #[inline]
+    pub fn from_vec(args: Vec<ArgumentSlot>) -> Self {
+        if args.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Box::new(args)))
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[ArgumentSlot] {
+        match &self.0 {
+            Some(vec) => vec.as_slice(),
+            None => &[],
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [ArgumentSlot] {
+        match &mut self.0 {
+            Some(vec) => vec.as_mut_slice(),
+            None => &mut [],
+        }
+    }
+}
+
+impl std::ops::Deref for ThinArgs {
+    type Target = [ArgumentSlot];
+
+    #[inline]
+    fn deref(&self) -> &[ArgumentSlot] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for ThinArgs {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [ArgumentSlot] {
+        self.as_mut_slice()
+    }
+}
+
+impl From<Vec<ArgumentSlot>> for ThinArgs {
+    #[inline]
+    fn from(args: Vec<ArgumentSlot>) -> Self {
+        Self::from_vec(args)
+    }
+}
+
 /// Mutable AST node stored inside [`Ast`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Node {
@@ -226,7 +362,7 @@ pub enum Node {
     /// Prefix command with argument slots.
     Command {
         /// Command name without leading backslash
-        name: String,
+        name: AstStr,
         /// Slots defined by the matched command spec
         args: Vec<ArgumentSlot>,
         /// Whether this name is present in the knowledge base.
@@ -235,9 +371,9 @@ pub enum Node {
     /// Infix command with explicit left and right operands.
     Infix {
         /// Command name without leading backslash
-        name: String,
+        name: AstStr,
         /// Additional argument slots owned by the infix node
-        args: Vec<ArgumentSlot>,
+        args: ThinArgs,
         /// Left operand subtree
         left: NodeId,
         /// Right operand subtree
@@ -246,16 +382,16 @@ pub enum Node {
     /// Declarative command with explicit argument slots.
     Declarative {
         /// Command name without leading backslash
-        name: String,
+        name: AstStr,
         /// Additional argument slots owned by the declarative node
         args: Vec<ArgumentSlot>,
     },
     /// Environment node whose body must always be a group.
     Environment {
         /// Environment name without `begin` / `end`
-        name: String,
+        name: AstStr,
         /// Parsed argument slots attached to the environment
-        args: Vec<ArgumentSlot>,
+        args: Box<[ArgumentSlot]>,
         /// Whether this name is present in the knowledge base.
         known: bool,
         /// Environment body subtree. Must be a [`Node::Group`]
@@ -276,7 +412,7 @@ pub enum Node {
         count: usize,
     },
     /// Text-mode text chunk
-    Text(String),
+    Text(AstStr),
     /// Single character node
     Char(char),
     /// Active `~` space node
@@ -295,11 +431,19 @@ pub enum Node {
     /// serialization can round-trip it losslessly.
     Error {
         /// Human-readable recovery message captured by the parser.
-        message: String,
+        message: Box<str>,
         /// Verbatim source slice the parser failed to interpret.
-        snippet: String,
+        snippet: Box<str>,
     },
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<Delimiter>() <= 24);
+    assert!(std::mem::size_of::<GroupKind>() <= 16);
+    assert!(std::mem::size_of::<ArgumentKind>() <= 16);
+    assert!(std::mem::size_of::<Argument>() <= 48);
+    assert!(std::mem::size_of::<Node>() <= 48);
+};
 
 impl Node {
     /// Return the lightweight discriminant for this node.
@@ -332,10 +476,9 @@ impl Node {
     /// Argument slots of a command-like node; other kinds have none.
     pub fn arg_slots(&self) -> &[ArgumentSlot] {
         match self {
-            Node::Command { args, .. }
-            | Node::Infix { args, .. }
-            | Node::Declarative { args, .. }
-            | Node::Environment { args, .. } => args,
+            Node::Command { args, .. } | Node::Declarative { args, .. } => args,
+            Node::Infix { args, .. } => args,
+            Node::Environment { args, .. } => args,
             _ => &[],
         }
     }
@@ -352,23 +495,15 @@ impl Node {
                 Slot::GroupChild(index),
             ) => &mut children[index],
             (
-                Node::Command { args, .. }
-                | Node::Infix { args, .. }
-                | Node::Declarative { args, .. }
-                | Node::Environment { args, .. },
+                Node::Command { args, .. } | Node::Declarative { args, .. },
                 Slot::Argument(index),
-            ) => match args
-                .get_mut(index)
-                .and_then(Option::as_mut)
-                .map(|arg| &mut arg.value)
-            {
-                Some(
-                    ArgumentValue::MathContent(child)
-                    | ArgumentValue::TextContent(child)
-                    | ArgumentValue::OperatorNameContent(child),
-                ) => child,
-                _ => panic!("Argument slot is not content"),
-            },
+            ) => Self::arg_slot_child_mut(args.as_mut_slice(), index),
+            (Node::Infix { args, .. }, Slot::Argument(index)) => {
+                Self::arg_slot_child_mut(args.as_mut_slice(), index)
+            }
+            (Node::Environment { args, .. }, Slot::Argument(index)) => {
+                Self::arg_slot_child_mut(args, index)
+            }
             (Node::Scripted { base, .. }, Slot::ScriptBase) => base,
             (
                 Node::Scripted {
@@ -388,6 +523,21 @@ impl Node {
             (Node::Infix { right, .. }, Slot::InfixRight) => right,
             (Node::Environment { body, .. }, Slot::EnvBody) => body,
             _ => panic!("Node has no child in this slot"),
+        }
+    }
+
+    fn arg_slot_child_mut(args: &mut [ArgumentSlot], index: usize) -> &mut NodeId {
+        match args
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .map(|arg| &mut arg.value)
+        {
+            Some(
+                ArgumentValue::MathContent(child)
+                | ArgumentValue::TextContent(child)
+                | ArgumentValue::OperatorNameContent(child),
+            ) => child,
+            _ => panic!("Argument slot is not content"),
         }
     }
 }

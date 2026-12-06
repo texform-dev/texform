@@ -65,8 +65,8 @@ define_rule! {
                 starred,
                 body,
                 FencePair {
-                    auto_left: Delimiter::Control("|".to_string()),
-                    auto_right: Delimiter::Control("|".to_string()),
+                    auto_left: Delimiter::Control("|".into()),
+                    auto_right: Delimiter::Control("|".into()),
                     fixed_left: FenceToken::Control("|"),
                     fixed_right: FenceToken::Control("|"),
                 },

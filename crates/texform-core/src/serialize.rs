@@ -993,7 +993,8 @@ impl<'a, R: Recorder> Serializer<'a, R> {
             GroupKind::Explicit | GroupKind::Implicit => {
                 self.emit_wrapped(child_mode, AtomKind::Brace, "{", "}", children);
             }
-            GroupKind::Delimited { left, right } => {
+            GroupKind::Delimited(pair) => {
+                let (left, right) = &**pair;
                 self.writer.emit(
                     ContentMode::Math,
                     AtomKind::ControlSequence,
@@ -1300,51 +1301,50 @@ impl<'a, R: Recorder> Serializer<'a, R> {
             (ArgumentKind::Optional, value) => {
                 self.emit_scalar_wrapped(arg_index, value, "[", "]", mode, opening_boundary)
             }
-            (ArgumentKind::Until { close }, value) => {
+            (ArgumentKind::Until(close), value) => {
                 self.emit_until_argument(arg_index, close, value, mode, opening_boundary)
             }
-            (ArgumentKind::Delimited { open, close }, ArgumentValue::MathContent(node))
-            | (ArgumentKind::Paired { open, close }, ArgumentValue::MathContent(node)) => self
+            (ArgumentKind::Delimited(pair), ArgumentValue::MathContent(node))
+            | (ArgumentKind::Paired(pair), ArgumentValue::MathContent(node)) => self
                 .emit_recorded_delimiters(
                     arg_index,
-                    open,
-                    close,
+                    &pair.0,
+                    &pair.1,
                     *node,
                     ContentMode::Math,
                     mode,
                     opening_boundary,
                 ),
-            (ArgumentKind::Delimited { open, close }, ArgumentValue::TextContent(node))
-            | (ArgumentKind::Paired { open, close }, ArgumentValue::TextContent(node)) => self
+            (ArgumentKind::Delimited(pair), ArgumentValue::TextContent(node))
+            | (ArgumentKind::Paired(pair), ArgumentValue::TextContent(node)) => self
                 .emit_recorded_delimiters(
                     arg_index,
-                    open,
-                    close,
+                    &pair.0,
+                    &pair.1,
                     *node,
                     ContentMode::Text,
                     mode,
                     opening_boundary,
                 ),
-            (ArgumentKind::Delimited { open, close }, ArgumentValue::OperatorNameContent(node))
-            | (ArgumentKind::Paired { open, close }, ArgumentValue::OperatorNameContent(node)) => {
-                self.emit_operator_name_between_delimiters(
+            (ArgumentKind::Delimited(pair), ArgumentValue::OperatorNameContent(node))
+            | (ArgumentKind::Paired(pair), ArgumentValue::OperatorNameContent(node)) => self
+                .emit_operator_name_between_delimiters(
                     arg_index,
-                    open,
-                    close,
+                    &pair.0,
+                    &pair.1,
                     *node,
                     mode,
                     opening_boundary,
-                )
-            }
-            (ArgumentKind::Delimited { open, close }, value)
-            | (ArgumentKind::Paired { open, close }, value) => self.emit_scalar_between_delimiters(
-                arg_index,
-                open,
-                close,
-                value,
-                mode,
-                opening_boundary,
-            ),
+                ),
+            (ArgumentKind::Delimited(pair), value) | (ArgumentKind::Paired(pair), value) => self
+                .emit_scalar_between_delimiters(
+                    arg_index,
+                    &pair.0,
+                    &pair.1,
+                    value,
+                    mode,
+                    opening_boundary,
+                ),
         }
     }
 
@@ -2407,8 +2407,8 @@ mod tests {
 
         let mut ast = Ast::new();
         let error = ast.new_node(Node::Error {
-            message: "unexpected".to_string(),
-            snippet: r"\bad{".to_string(),
+            message: "unexpected".into(),
+            snippet: r"\bad{".into(),
         });
         ast.append_child(ast.root(), error);
 
@@ -2708,17 +2708,17 @@ mod tests {
             Delimiter::Char(' '),
             Delimiter::Char('\x00'),
             Delimiter::Char('α'),
-            Delimiter::Control(String::new()),
-            Delimiter::Control("langle".to_string()),
-            Delimiter::Control("|".to_string()),
-            Delimiter::Control("\n".to_string()),
-            Delimiter::Control("\r\n".to_string()),
-            Delimiter::Control("foo1".to_string()),
-            Delimiter::Control("α".to_string()),
-            Delimiter::Control("sp".to_string()),
-            Delimiter::Control("sb".to_string()),
-            Delimiter::Control("sp1".to_string()),
-            Delimiter::Control("spadesuit".to_string()),
+            Delimiter::Control("".into()),
+            Delimiter::Control("langle".into()),
+            Delimiter::Control("|".into()),
+            Delimiter::Control("\n".into()),
+            Delimiter::Control("\r\n".into()),
+            Delimiter::Control("foo1".into()),
+            Delimiter::Control("α".into()),
+            Delimiter::Control("sp".into()),
+            Delimiter::Control("sb".into()),
+            Delimiter::Control("sp1".into()),
+            Delimiter::Control("spadesuit".into()),
         ];
         for delimiter in &cases {
             let text = match delimiter {

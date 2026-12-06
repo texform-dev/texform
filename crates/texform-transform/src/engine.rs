@@ -323,7 +323,7 @@ pub(crate) mod tests {
             cx.ast.replace_node(
                 node_id,
                 Node::Command {
-                    name: base::cmd::MATHBF.name.to_string(),
+                    name: base::cmd::MATHBF.name.into(),
                     args: vec![body],
                     known: true,
                 },

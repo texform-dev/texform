@@ -24,7 +24,7 @@ pub(super) fn drop_spacer(ast: &mut Ast, node_id: NodeId, spacer_names: &[&str])
                 kind: GroupKind::Implicit,
                 mode: ContentMode::Math,
             },
-            ContentMode::Text => Node::Text(" ".to_string()),
+            ContentMode::Text => Node::Text(" ".into()),
         };
         ast.replace_node_drop_detached_children(node_id, replacement);
     }
@@ -58,9 +58,9 @@ fn collapse_text_spacer_runs(ast: &mut Ast, parent: NodeId, spacer_names: &[&str
         } else {
             if run_tail.is_some_and(|tail| command_name_ends_in_letter(ast, tail))
                 && let Some(text) = ast.text_mut(child)
-                && text.starts_with(' ')
+                && let Some(rest) = text.strip_prefix(' ')
             {
-                text.remove(0);
+                *text = crate::ast::AstStr::from(rest);
             }
             kept.push(child);
             run_tail = None;
@@ -68,7 +68,7 @@ fn collapse_text_spacer_runs(ast: &mut Ast, parent: NodeId, spacer_names: &[&str
     }
 
     for head in run_heads {
-        ast.replace_node_drop_detached_children(head, Node::Text(" ".to_string()));
+        ast.replace_node_drop_detached_children(head, Node::Text(" ".into()));
     }
     remove_replaced_children(ast, parent, kept);
 }
@@ -103,9 +103,9 @@ fn consume_direct_text_argument_separator(ast: &mut Ast, node_id: NodeId) {
                     return;
                 };
                 if let Some(text) = ast.text_mut(next)
-                    && text.starts_with(' ')
+                    && let Some(rest) = text.strip_prefix(' ')
                 {
-                    text.remove(0);
+                    *text = crate::ast::AstStr::from(rest);
                 }
                 return;
             }
@@ -138,7 +138,7 @@ mod tests {
 
     fn spacer(ast: &mut Ast, name: &str) -> NodeId {
         ast.new_node(Node::Command {
-            name: name.to_string(),
+            name: name.into(),
             args: Vec::new(),
             known: true,
         })
@@ -152,12 +152,12 @@ mod tests {
             kind: GroupKind::Explicit,
             mode: ContentMode::Text,
         });
-        let a = ast.new_node(Node::Text("A".to_string()));
+        let a = ast.new_node(Node::Text("A".into()));
         let first = spacer(&mut ast, "quad");
         let second = spacer(&mut ast, "quad");
-        let x = ast.new_node(Node::Text("X".to_string()));
+        let x = ast.new_node(Node::Text("X".into()));
         let third = spacer(&mut ast, "quad");
-        let b = ast.new_node(Node::Text("B".to_string()));
+        let b = ast.new_node(Node::Text("B".into()));
         for child in [a, first, second, x, third, b] {
             ast.append_child(text_group, child);
         }
@@ -167,11 +167,11 @@ mod tests {
 
         let children = ast.children(text_group);
         assert_eq!(children.len(), 5);
-        assert_eq!(ast.node(children[0]), &Node::Text("A".to_string()));
-        assert_eq!(ast.node(children[1]), &Node::Text(" ".to_string()));
-        assert_eq!(ast.node(children[2]), &Node::Text("X".to_string()));
-        assert_eq!(ast.node(children[3]), &Node::Text(" ".to_string()));
-        assert_eq!(ast.node(children[4]), &Node::Text("B".to_string()));
+        assert_eq!(ast.node(children[0]), &Node::Text("A".into()));
+        assert_eq!(ast.node(children[1]), &Node::Text(" ".into()));
+        assert_eq!(ast.node(children[2]), &Node::Text("X".into()));
+        assert_eq!(ast.node(children[3]), &Node::Text(" ".into()));
+        assert_eq!(ast.node(children[4]), &Node::Text("B".into()));
         assert!(!ast.contains(second));
         ast.assert_invariants();
     }

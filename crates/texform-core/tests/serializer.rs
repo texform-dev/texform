@@ -205,12 +205,12 @@ fn paired_argument_delimiters_use_wrapper_mode() {
     });
     let x = ast.new_node(Node::Char('x'));
     let paired = ast.new_node(Node::Command {
-        name: "mark".to_string(),
+        name: "mark".into(),
         args: vec![Some(Argument {
-            kind: ArgumentKind::Paired {
-                open: texform_core::ast::Delimiter::Char('|'),
-                close: texform_core::ast::Delimiter::Char('|'),
-            },
+            kind: ArgumentKind::Paired(Box::new((
+                texform_core::ast::Delimiter::Char('|'),
+                texform_core::ast::Delimiter::Char('|'),
+            ))),
             no_leading_space: false,
             value: ArgumentValue::MathContent(x),
         })],
@@ -218,7 +218,7 @@ fn paired_argument_delimiters_use_wrapper_mode() {
     });
     ast.append_child(text_group, paired);
     let wrapper = ast.new_node(Node::Command {
-        name: "text".to_string(),
+        name: "text".into(),
         args: vec![Some(Argument {
             kind: ArgumentKind::Mandatory,
             no_leading_space: false,
@@ -253,8 +253,8 @@ fn empty_error_snippet_has_no_zero_width_token() {
     for snippet in ["", r"\bad{"] {
         let mut ast = Ast::new();
         let error = ast.new_node(Node::Error {
-            message: "unexpected".to_string(),
-            snippet: snippet.to_string(),
+            message: "unexpected".into(),
+            snippet: snippet.into(),
         });
         ast.append_child(ast.root(), error);
         let result = serialize_fragmented(&ast);
@@ -413,12 +413,12 @@ fn test_serialize_manual_nodes_for_groups_and_literals() {
     let x = ast.new_node(Node::Char('x'));
     let y = ast.new_node(Node::Char('y'));
     let unknown = ast.new_node(Node::Command {
-        name: "mystery".to_string(),
+        name: "mystery".into(),
         args: vec![],
         known: false,
     });
     let active_space = ast.new_node(Node::ActiveSpace);
-    let text = ast.new_node(Node::Text("abc".to_string()));
+    let text = ast.new_node(Node::Text("abc".into()));
 
     ast.append_child(explicit, x);
     ast.append_child(implicit, y);
@@ -445,7 +445,7 @@ fn test_serialize_command_argument_does_not_double_wrap_group_content() {
     ast.append_child(group, x);
 
     let command = ast.new_node(Node::Command {
-        name: "sqrt".to_string(),
+        name: "sqrt".into(),
         args: vec![Some(Argument {
             kind: ArgumentKind::Mandatory,
             no_leading_space: false,
@@ -655,7 +655,7 @@ fn test_serialize_text_mode_single_char_argument_uses_text_content_variant() {
     let root = ast.root();
     let ch = ast.new_node(Node::Char('x'));
     let command = ast.new_node(Node::Command {
-        name: "text".to_string(),
+        name: "text".into(),
         args: vec![Some(Argument {
             kind: ArgumentKind::Mandatory,
             no_leading_space: false,
@@ -672,14 +672,14 @@ fn test_serialize_text_mode_single_char_argument_uses_text_content_variant() {
 fn test_serialize_scalar_arguments_stay_opaque() {
     let mut ast = Ast::new();
     let root = ast.root();
-    let file = ast.new_node(Node::Text("file".to_string()));
+    let file = ast.new_node(Node::Text("file".into()));
     let command = ast.new_node(Node::Command {
-        name: "includegraphics".to_string(),
+        name: "includegraphics".into(),
         args: vec![
             Some(Argument {
                 kind: ArgumentKind::Optional,
                 no_leading_space: false,
-                value: ArgumentValue::KeyVal("width=1em".to_string()),
+                value: ArgumentValue::KeyVal("width=1em".into()),
             }),
             Some(Argument {
                 kind: ArgumentKind::Mandatory,
@@ -700,40 +700,38 @@ fn test_serialize_other_scalar_argument_variants() {
     let root = ast.root();
 
     let label = ast.new_node(Node::Command {
-        name: "label".to_string(),
+        name: "label".into(),
         args: vec![Some(Argument {
             kind: ArgumentKind::Mandatory,
             no_leading_space: false,
-            value: ArgumentValue::CSName("sec:intro".to_string()),
+            value: ArgumentValue::CSName("sec:intro".into()),
         })],
         known: true,
     });
     let numeral = ast.new_node(Node::Command {
-        name: "romannumeral".to_string(),
+        name: "romannumeral".into(),
         args: vec![Some(Argument {
             kind: ArgumentKind::Mandatory,
             no_leading_space: false,
-            value: ArgumentValue::Integer("12".to_string()),
+            value: ArgumentValue::Integer("12".into()),
         })],
         known: true,
     });
     let columns = ast.new_node(Node::Command {
-        name: "arraycols".to_string(),
+        name: "arraycols".into(),
         args: vec![Some(Argument {
             kind: ArgumentKind::Mandatory,
             no_leading_space: false,
-            value: ArgumentValue::Column("lcr".to_string()),
+            value: ArgumentValue::Column("lcr".into()),
         })],
         known: true,
     });
     let delim = ast.new_node(Node::Command {
-        name: "delim".to_string(),
+        name: "delim".into(),
         args: vec![Some(Argument {
             kind: ArgumentKind::Mandatory,
             no_leading_space: false,
-            value: ArgumentValue::Delimiter(texform_core::ast::Delimiter::Control(
-                "langle".to_string(),
-            )),
+            value: ArgumentValue::Delimiter(texform_core::ast::Delimiter::Control("langle".into())),
         })],
         known: true,
     });
@@ -755,18 +753,16 @@ fn test_serialize_mandatory_delimiter_emits_bare_token() {
     let root = ast.root();
 
     let control = ast.new_node(Node::Command {
-        name: "delim".to_string(),
+        name: "delim".into(),
         args: vec![Some(Argument {
             kind: ArgumentKind::Mandatory,
             no_leading_space: false,
-            value: ArgumentValue::Delimiter(texform_core::ast::Delimiter::Control(
-                "vert".to_string(),
-            )),
+            value: ArgumentValue::Delimiter(texform_core::ast::Delimiter::Control("vert".into())),
         })],
         known: true,
     });
     let paren = ast.new_node(Node::Command {
-        name: "delim".to_string(),
+        name: "delim".into(),
         args: vec![Some(Argument {
             kind: ArgumentKind::Mandatory,
             no_leading_space: false,
@@ -775,7 +771,7 @@ fn test_serialize_mandatory_delimiter_emits_bare_token() {
         known: true,
     });
     let empty = ast.new_node(Node::Command {
-        name: "delim".to_string(),
+        name: "delim".into(),
         args: vec![Some(Argument {
             kind: ArgumentKind::Mandatory,
             no_leading_space: false,
@@ -826,7 +822,7 @@ fn test_serialize_group_and_optional_delimiter_keep_wrappers() {
     let root = ast.root();
 
     let group = ast.new_node(Node::Command {
-        name: "gdelim".to_string(),
+        name: "gdelim".into(),
         args: vec![Some(Argument {
             kind: ArgumentKind::Group,
             no_leading_space: false,
@@ -835,7 +831,7 @@ fn test_serialize_group_and_optional_delimiter_keep_wrappers() {
         known: true,
     });
     let optional = ast.new_node(Node::Command {
-        name: "odelim".to_string(),
+        name: "odelim".into(),
         args: vec![Some(Argument {
             kind: ArgumentKind::Optional,
             no_leading_space: false,
@@ -855,13 +851,11 @@ fn test_serialize_control_delimiter_keeps_space_before_letter() {
     let mut ast = Ast::new();
     let root = ast.root();
     let command = ast.new_node(Node::Command {
-        name: "big".to_string(),
+        name: "big".into(),
         args: vec![Some(Argument {
             kind: ArgumentKind::Mandatory,
             no_leading_space: false,
-            value: ArgumentValue::Delimiter(texform_core::ast::Delimiter::Control(
-                "langle".to_string(),
-            )),
+            value: ArgumentValue::Delimiter(texform_core::ast::Delimiter::Control("langle".into())),
         })],
         known: true,
     });
@@ -882,14 +876,14 @@ fn test_serialize_paired_argument_replays_recorded_delimiters_and_skips_missing_
     let root = ast.root();
     let x = ast.new_node(Node::Char('x'));
     let command = ast.new_node(Node::Command {
-        name: "qty".to_string(),
+        name: "qty".into(),
         args: vec![
             None,
             Some(Argument {
-                kind: ArgumentKind::Paired {
-                    open: texform_core::ast::Delimiter::Char('|'),
-                    close: texform_core::ast::Delimiter::Char('|'),
-                },
+                kind: ArgumentKind::Paired(Box::new((
+                    texform_core::ast::Delimiter::Char('|'),
+                    texform_core::ast::Delimiter::Char('|'),
+                ))),
                 no_leading_space: false,
                 value: ArgumentValue::MathContent(x),
             }),
@@ -907,7 +901,7 @@ fn test_serialize_star_slot_sticks_to_command_name() {
     let root = ast.root();
     let body = ast.new_node(Node::Char('x'));
     let command = ast.new_node(Node::Command {
-        name: "operatorname".to_string(),
+        name: "operatorname".into(),
         args: vec![
             Some(Argument {
                 kind: ArgumentKind::Star,
@@ -982,7 +976,7 @@ fn test_serialize_flat_declarative_without_scope_wrapper() {
     let mut ast = Ast::new();
     let root = ast.root();
     let decl = ast.new_node(Node::Declarative {
-        name: "bfseries".to_string(),
+        name: "bfseries".into(),
         args: Vec::new(),
     });
     let x = ast.new_node(Node::Char('x'));
@@ -1024,8 +1018,8 @@ fn test_serialize_environment_preserves_explicit_body_group() {
     let x = ast.new_node(Node::Char('x'));
     ast.append_child(body, x);
     let env = ast.new_node(Node::Environment {
-        name: "matrix".to_string(),
-        args: Vec::new(),
+        name: "matrix".into(),
+        args: Box::default(),
         known: true,
         body,
     });
@@ -1043,12 +1037,12 @@ fn test_serialize_environment_inside_text_mode_stays_compact() {
         kind: GroupKind::Implicit,
         mode: ContentMode::Text,
     });
-    let body_text = ast.new_node(Node::Text("x".to_string()));
+    let body_text = ast.new_node(Node::Text("x".into()));
     ast.append_child(body, body_text);
 
     let env = ast.new_node(Node::Environment {
-        name: "quote".to_string(),
-        args: Vec::new(),
+        name: "quote".into(),
+        args: Box::default(),
         known: true,
         body,
     });
@@ -1058,14 +1052,14 @@ fn test_serialize_environment_inside_text_mode_stays_compact() {
         kind: GroupKind::Implicit,
         mode: ContentMode::Text,
     });
-    let left = ast.new_node(Node::Text("a".to_string()));
-    let right = ast.new_node(Node::Text("b".to_string()));
+    let left = ast.new_node(Node::Text("a".into()));
+    let right = ast.new_node(Node::Text("b".into()));
     ast.append_child(text_group, left);
     ast.append_child(text_group, env);
     ast.append_child(text_group, right);
 
     let command = ast.new_node(Node::Command {
-        name: "text".to_string(),
+        name: "text".into(),
         args: vec![Some(Argument {
             kind: ArgumentKind::Mandatory,
             no_leading_space: false,
@@ -1083,14 +1077,14 @@ fn test_serialize_scalar_paired_argument_keeps_math_spacing() {
     let mut ast = Ast::new();
     let root = ast.root();
     let command = ast.new_node(Node::Command {
-        name: "qty".to_string(),
+        name: "qty".into(),
         args: vec![Some(Argument {
-            kind: ArgumentKind::Paired {
-                open: texform_core::ast::Delimiter::Char('|'),
-                close: texform_core::ast::Delimiter::Char('|'),
-            },
+            kind: ArgumentKind::Paired(Box::new((
+                texform_core::ast::Delimiter::Char('|'),
+                texform_core::ast::Delimiter::Char('|'),
+            ))),
             no_leading_space: false,
-            value: ArgumentValue::Integer("12".to_string()),
+            value: ArgumentValue::Integer("12".into()),
         })],
         known: true,
     });
@@ -1110,16 +1104,16 @@ fn test_serialize_text_mode_control_word_keeps_text_boundary() {
         mode: ContentMode::Text,
     });
     let alpha = ast.new_node(Node::Command {
-        name: "alpha".to_string(),
+        name: "alpha".into(),
         args: Vec::new(),
         known: true,
     });
-    let suffix = ast.new_node(Node::Text("x".to_string()));
+    let suffix = ast.new_node(Node::Text("x".into()));
     ast.append_child(text_group, alpha);
     ast.append_child(text_group, suffix);
 
     let command = ast.new_node(Node::Command {
-        name: "text".to_string(),
+        name: "text".into(),
         args: vec![Some(Argument {
             kind: ArgumentKind::Mandatory,
             no_leading_space: false,
@@ -1149,12 +1143,12 @@ fn test_serialize_paired_argument_unwraps_multi_item_content_group() {
     ast.append_child(content, y);
 
     let command = ast.new_node(Node::Command {
-        name: "qty".to_string(),
+        name: "qty".into(),
         args: vec![Some(Argument {
-            kind: ArgumentKind::Paired {
-                open: texform_core::ast::Delimiter::Char('('),
-                close: texform_core::ast::Delimiter::Char(')'),
-            },
+            kind: ArgumentKind::Paired(Box::new((
+                texform_core::ast::Delimiter::Char('('),
+                texform_core::ast::Delimiter::Char(')'),
+            ))),
             no_leading_space: false,
             value: ArgumentValue::MathContent(content),
         })],
@@ -1175,17 +1169,17 @@ fn test_serialize_text_mode_paired_scalar_stays_compact() {
         kind: GroupKind::Implicit,
         mode: ContentMode::Text,
     });
-    let left = ast.new_node(Node::Text("a".to_string()));
-    let right = ast.new_node(Node::Text("b".to_string()));
+    let left = ast.new_node(Node::Text("a".into()));
+    let right = ast.new_node(Node::Text("b".into()));
     let command = ast.new_node(Node::Command {
-        name: "mark".to_string(),
+        name: "mark".into(),
         args: vec![Some(Argument {
-            kind: ArgumentKind::Paired {
-                open: texform_core::ast::Delimiter::Char('|'),
-                close: texform_core::ast::Delimiter::Char('|'),
-            },
+            kind: ArgumentKind::Paired(Box::new((
+                texform_core::ast::Delimiter::Char('|'),
+                texform_core::ast::Delimiter::Char('|'),
+            ))),
             no_leading_space: false,
-            value: ArgumentValue::Integer("12".to_string()),
+            value: ArgumentValue::Integer("12".into()),
         })],
         known: true,
     });
@@ -1194,7 +1188,7 @@ fn test_serialize_text_mode_paired_scalar_stays_compact() {
     ast.append_child(text_group, right);
 
     let wrapper = ast.new_node(Node::Command {
-        name: "text".to_string(),
+        name: "text".into(),
         args: vec![Some(Argument {
             kind: ArgumentKind::Mandatory,
             no_leading_space: false,
@@ -1336,8 +1330,8 @@ fn every_style_matches_fragmented_latex() {
     let error = {
         let mut ast = Ast::new();
         let error = ast.new_node(Node::Error {
-            message: "unexpected".to_string(),
-            snippet: r"\bad{".to_string(),
+            message: "unexpected".into(),
+            snippet: r"\bad{".into(),
         });
         ast.append_child(ast.root(), error);
         ast
@@ -1417,7 +1411,7 @@ fn assert_parsed_idempotent(src: &str, expected: &str) {
 
 fn command_node(name: &str) -> Node {
     Node::Command {
-        name: name.to_string(),
+        name: name.into(),
         args: Vec::new(),
         known: true,
     }
@@ -1425,8 +1419,8 @@ fn command_node(name: &str) -> Node {
 
 fn empty_error_node() -> Node {
     Node::Error {
-        message: "empty".to_string(),
-        snippet: String::new(),
+        message: "empty".into(),
+        snippet: "".into(),
     }
 }
 
@@ -1446,7 +1440,7 @@ fn group_node(ast: &mut Ast, mode: ContentMode, children: &[NodeId]) -> NodeId {
 /// Add a `\text` command whose mandatory argument is `body`.
 fn text_command_node(ast: &mut Ast, body: NodeId) -> NodeId {
     ast.new_node(Node::Command {
-        name: "text".to_string(),
+        name: "text".into(),
         args: vec![Some(Argument {
             kind: ArgumentKind::Mandatory,
             no_leading_space: false,
@@ -1602,7 +1596,7 @@ fn handcrafted_control_word_does_not_add_lexical_space_before_digit_whitespace_o
         r"\text {\dagger1}"
     );
 
-    let text_space = text_wrapper(vec![command_node("dagger"), Node::Text("  x".to_string())]);
+    let text_space = text_wrapper(vec![command_node("dagger"), Node::Text("  x".into())]);
     assert_eq!(serialize(&text_space), r"\text {\dagger  x}");
 
     let mut nested = Ast::new();
@@ -1914,7 +1908,7 @@ fn environment_header_spacing_does_not_change_text_token_modes() {
     let body = group_node(&mut ast, ContentMode::Text, &[child]);
     let env = ast.new_node(Node::Environment {
         name: "probe".into(),
-        args: vec![],
+        args: Box::default(),
         body,
         known: false,
     });

@@ -111,7 +111,7 @@ fn test_conversion_preserves_unknown_command_and_active_space() {
     assert_eq!(
         ast.node(children[2]),
         &Node::Command {
-            name: "mystery".to_string(),
+            name: "mystery".into(),
             args: vec![],
             known: false,
         }
@@ -203,7 +203,7 @@ fn test_conversion_preserves_scalar_argument_values() {
             assert_eq!(name, "hspace");
             let arg = args[0].as_ref().unwrap();
             assert_eq!(arg.kind, ArgumentKind::Mandatory);
-            assert_eq!(arg.value, ArgumentValue::Dimension("1em".to_string()));
+            assert_eq!(arg.value, ArgumentValue::Dimension("1em".into()));
             assert!(ast.edges(children[1]).is_empty());
         }
         other => panic!("Expected hspace command, got {:?}", other),
@@ -214,7 +214,7 @@ fn test_conversion_preserves_scalar_argument_values() {
             assert_eq!(name, "romannumeral");
             let arg = args[0].as_ref().unwrap();
             assert_eq!(arg.kind, ArgumentKind::Mandatory);
-            assert_eq!(arg.value, ArgumentValue::Integer("12".to_string()));
+            assert_eq!(arg.value, ArgumentValue::Integer("12".into()));
             assert!(ast.edges(children[2]).is_empty());
         }
         other => panic!("Expected romannumeral command, got {:?}", other),
@@ -224,7 +224,7 @@ fn test_conversion_preserves_scalar_argument_values() {
         Node::Command { name, args, .. } => {
             assert_eq!(name, "label");
             let arg = args[0].as_ref().unwrap();
-            assert_eq!(arg.value, ArgumentValue::CSName("sec:intro".to_string()));
+            assert_eq!(arg.value, ArgumentValue::CSName("sec:intro".into()));
             assert!(ast.edges(children[3]).is_empty());
         }
         other => panic!("Expected label command, got {:?}", other),
@@ -250,7 +250,7 @@ fn test_conversion_preserves_content_argument_edges() {
             assert_eq!(args.len(), 2);
             assert_eq!(
                 args[0].as_ref().unwrap().value,
-                ArgumentValue::KeyVal("width=1em".to_string())
+                ArgumentValue::KeyVal("width=1em".into())
             );
 
             let text = match &args[1].as_ref().unwrap().value {
@@ -265,7 +265,7 @@ fn test_conversion_preserves_content_argument_edges() {
                     slot: Slot::Argument(1),
                 })
             );
-            assert_eq!(ast.node(text), &Node::Text("file".to_string()));
+            assert_eq!(ast.node(text), &Node::Text("file".into()));
         }
         other => panic!("Expected includegraphics command, got {:?}", other),
     }
@@ -276,9 +276,9 @@ fn test_conversion_preserves_content_argument_edges() {
             let arg = args[0].as_ref().unwrap();
 
             match &arg.kind {
-                ArgumentKind::Paired { open, close } => {
-                    assert_eq!(open, &Delimiter::Char('|'));
-                    assert_eq!(close, &Delimiter::Char('|'));
+                ArgumentKind::Paired(pair) => {
+                    assert_eq!(&pair.0, &Delimiter::Char('|'));
+                    assert_eq!(&pair.1, &Delimiter::Char('|'));
                 }
                 other => panic!("Expected paired argument kind, got {:?}", other),
             }
@@ -310,9 +310,9 @@ fn test_conversion_preserves_content_argument_edges() {
 
             let delimited = args[1].as_ref().unwrap();
             match &delimited.kind {
-                ArgumentKind::Delimited { open, close } => {
-                    assert_eq!(open, &Delimiter::Char('{'));
-                    assert_eq!(close, &Delimiter::Char('}'));
+                ArgumentKind::Delimited(pair) => {
+                    assert_eq!(&pair.0, &Delimiter::Char('{'));
+                    assert_eq!(&pair.1, &Delimiter::Char('}'));
                 }
                 other => panic!("Expected brace-delimited argument, got {:?}", other),
             }
@@ -507,9 +507,9 @@ fn test_conversion_preserves_control_delimited_groups() {
         } => {
             assert_eq!(mode, &ContentMode::Math);
             match kind {
-                GroupKind::Delimited { left, right } => {
-                    assert_eq!(left, &Delimiter::Control("langle".to_string()));
-                    assert_eq!(right, &Delimiter::Control("rangle".to_string()));
+                GroupKind::Delimited(pair) => {
+                    assert_eq!(&pair.0, &Delimiter::Control("langle".into()));
+                    assert_eq!(&pair.1, &Delimiter::Control("rangle".into()));
                 }
                 other => panic!("Expected delimited group, got {:?}", other),
             }
@@ -558,8 +558,8 @@ fn test_from_syntax_root_preserves_error_node() {
     assert_eq!(
         ast.node(children[0]),
         &Node::Error {
-            message: "invalid \\left delimiter".to_string(),
-            snippet: "\\left\\foo x \\right)".to_string(),
+            message: "invalid \\left delimiter".into(),
+            snippet: "\\left\\foo x \\right)".into(),
         }
     );
     assert!(ast.edges(children[0]).is_empty());

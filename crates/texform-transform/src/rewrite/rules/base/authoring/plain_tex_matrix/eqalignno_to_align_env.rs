@@ -157,7 +157,7 @@ fn tag_content(cx: &mut RuleContext<'_>, nodes: Vec<NodeId>) -> NodeId {
         for node in nodes {
             cx.ast.remove_detached(node);
         }
-        return cx.ast.new_node(Node::Text(text));
+        return cx.ast.new_node(Node::Text(text.into()));
     }
 
     let math = cx.ast.new_node(Node::Group {

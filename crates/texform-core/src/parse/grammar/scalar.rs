@@ -735,10 +735,8 @@ pub(crate) fn validate_scalar_argument(
         Form::Mandatory | Form::Group => (Token::LBrace, Token::RBrace),
         Form::Optional => (Token::LBracket, Token::RBracket),
         // The protective brace layer precedes the terminator (`{raw}\of`).
-        Form::Until { close } => (Token::LBrace, boundary(close)),
-        Form::Delimited { open, close } | Form::Paired { open, close } => {
-            (boundary(open), boundary(close))
-        }
+        Form::Until(close) => (Token::LBrace, boundary(close)),
+        Form::Delimited(pair) | Form::Paired(pair) => (boundary(&pair.0), boundary(&pair.1)),
         Form::Star => return Err("scalar arguments cannot use star form"),
     };
 

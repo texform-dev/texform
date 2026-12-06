@@ -76,10 +76,7 @@ fn replace_with_auto_fence(
     cx.ast.replace_node_drop_detached_children(node_id,
         Node::Group {
             children,
-            kind: GroupKind::Delimited {
-                left: open,
-                right: close,
-            },
+            kind: GroupKind::delimited(open, close),
             mode: ContentMode::Math,
         },
     );

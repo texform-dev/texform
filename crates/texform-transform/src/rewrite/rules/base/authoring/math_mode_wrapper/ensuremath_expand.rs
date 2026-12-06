@@ -766,7 +766,7 @@ mod tests {
             mode: ContentMode::Math,
         });
         let ensuremath = ast.new_node(Node::Command {
-            name: "ensuremath".to_string(),
+            name: "ensuremath".into(),
             args: vec![mandatory_content_slot(group, ContentMode::Math)],
             known: true,
         });

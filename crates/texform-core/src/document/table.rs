@@ -169,12 +169,13 @@ impl NodeTable {
             Node::Command { name, .. }
             | Node::Infix { name, .. }
             | Node::Declarative { name, .. }
-            | Node::Environment { name, .. } => Some(name.clone()),
+            | Node::Environment { name, .. } => Some(name.as_str().to_owned()),
             _ => None,
         });
         self.value.push(match node {
             Node::Char(value) => Some(value.to_string()),
-            Node::Text(value) | Node::Error { snippet: value, .. } => Some(value.clone()),
+            Node::Text(value) => Some(value.as_str().to_owned()),
+            Node::Error { snippet, .. } => Some(snippet.to_string()),
             Node::Prime { count } => Some(count.to_string()),
             _ => None,
         });
@@ -184,10 +185,10 @@ impl NodeTable {
                 GroupKind::Explicit => (Some("explicit"), None, None),
                 GroupKind::Implicit => (Some("implicit"), None, None),
                 GroupKind::InlineMath => (Some("inline_math"), None, None),
-                GroupKind::Delimited { left, right } => (
+                GroupKind::Delimited(pair) => (
                     Some("delimited"),
-                    Some(DelimiterRef::from(left).to_string()),
-                    Some(DelimiterRef::from(right).to_string()),
+                    Some(DelimiterRef::from(&pair.0).to_string()),
+                    Some(DelimiterRef::from(&pair.1).to_string()),
                 ),
             },
             _ => (None, None, None),
@@ -237,13 +238,15 @@ impl ArgumentTable {
             ArgumentValue::Delimiter(value) => {
                 ("delimiter", Some(DelimiterRef::from(value).to_string()))
             }
-            ArgumentValue::CSName(value) => ("cs_name", Some(value.clone())),
-            ArgumentValue::ControlSequence(value) => ("control_sequence", Some(value.clone())),
-            ArgumentValue::Dimension(value) => ("dimension", Some(value.clone())),
-            ArgumentValue::Integer(value) => ("integer", Some(value.clone())),
-            ArgumentValue::Real(value) => ("real", Some(value.clone())),
-            ArgumentValue::KeyVal(value) => ("key_val", Some(value.clone())),
-            ArgumentValue::Column(value) => ("column", Some(value.clone())),
+            ArgumentValue::CSName(value) => ("cs_name", Some(value.as_str().to_owned())),
+            ArgumentValue::ControlSequence(value) => {
+                ("control_sequence", Some(value.as_str().to_owned()))
+            }
+            ArgumentValue::Dimension(value) => ("dimension", Some(value.as_str().to_owned())),
+            ArgumentValue::Integer(value) => ("integer", Some(value.as_str().to_owned())),
+            ArgumentValue::Real(value) => ("real", Some(value.as_str().to_owned())),
+            ArgumentValue::KeyVal(value) => ("key_val", Some(value.as_str().to_owned())),
+            ArgumentValue::Column(value) => ("column", Some(value.as_str().to_owned())),
             ArgumentValue::Boolean(value) => ("boolean", Some(value.to_string())),
         };
         self.value_kind.push(Some(kind));

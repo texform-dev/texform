@@ -8,7 +8,7 @@ pub(super) fn consume_following_text_separator(ast: &mut Ast, node_id: NodeId) {
     let Some(text) = ast.text_mut(next_id) else {
         return;
     };
-    if text.starts_with(' ') {
-        text.remove(0);
+    if let Some(rest) = text.strip_prefix(' ') {
+        *text = crate::ast::AstStr::from(rest);
     }
 }

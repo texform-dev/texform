@@ -58,12 +58,16 @@ impl ReportRecorder {
             Node::Command {
                 name, known: false, ..
             } => {
-                warnings.insert(TransformWarning::UnknownCommand { name: name.clone() });
+                warnings.insert(TransformWarning::UnknownCommand {
+                    name: name.as_str().to_owned(),
+                });
             }
             Node::Environment {
                 name, known: false, ..
             } => {
-                warnings.insert(TransformWarning::UnknownEnvironment { name: name.clone() });
+                warnings.insert(TransformWarning::UnknownEnvironment {
+                    name: name.as_str().to_owned(),
+                });
             }
             _ => {}
         });

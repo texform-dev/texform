@@ -117,7 +117,7 @@ define_rule! {
             };
 
             let operator = cx.ast.new_node(Node::Command {
-                name: record.name.to_string(),
+                name: record.name.into(),
                 args: vec![None; record.argspec.args.len()],
                 known: true,
             });

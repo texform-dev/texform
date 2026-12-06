@@ -22,19 +22,18 @@ pub use construct::{Arg, InMode, parse_char};
 pub use table::{ArgumentTable, ColumnarTree, NodeTable};
 mod edit;
 mod import;
-pub use path::NodeSlot;
+pub use path::{__validate_ast_conformance, NodeSlot};
 #[cfg(test)]
 mod tests;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use slotmap::SecondaryMap;
 use texform_interface::syntax_node::{self, SyntaxNode};
 
 pub use crate::ast::NodeKind;
 use crate::ast::{
     Argument, ArgumentKind, ArgumentSlot, ArgumentValue, Ast, ContentMode, Delimiter, GroupKind,
-    Node, NodeId as RawNodeId, ParentLink, Slot,
+    Node, NodeId as RawNodeId, NodeMap, ParentLink, Slot,
 };
 use crate::parse::tree::SpanTree;
 use crate::parse::{KnowledgeBase, ParseDiagnostic, Span};
@@ -198,7 +197,7 @@ impl DelimiterValue {
         match self {
             DelimiterValue::None => Delimiter::None,
             DelimiterValue::Char(ch) => Delimiter::Char(ch),
-            DelimiterValue::Control(name) => Delimiter::Control(name),
+            DelimiterValue::Control(name) => Delimiter::Control(name.into()),
         }
     }
 }
@@ -208,11 +207,11 @@ impl DelimiterValue {
 /// Every document shares the immutable knowledge base defining its commands.
 pub struct Document {
     ast: Ast,
-    spans: SecondaryMap<RawNodeId, Span>,
+    spans: NodeMap<Span>,
     has_errors: bool,
     id: DocumentId,
     knowledge_base: KnowledgeBase,
-    detached_modes: SecondaryMap<RawNodeId, ContentMode>,
+    detached_modes: NodeMap<ContentMode>,
 }
 
 impl Document {
@@ -234,11 +233,11 @@ impl Document {
     pub fn with_knowledge_base(knowledge_base: &KnowledgeBase, mode: ContentMode) -> Self {
         Document {
             ast: Ast::with_root_mode(mode),
-            spans: SecondaryMap::new(),
+            spans: NodeMap::new(),
             has_errors: false,
             id: next_document_id(),
             knowledge_base: knowledge_base.clone(),
-            detached_modes: SecondaryMap::new(),
+            detached_modes: NodeMap::new(),
         }
     }
 
@@ -256,11 +255,11 @@ impl Document {
         let has_errors = ast.contains_error();
         let document = Document {
             ast,
-            spans: SecondaryMap::new(),
+            spans: NodeMap::new(),
             has_errors,
             id: next_document_id(),
             knowledge_base: knowledge_base.clone(),
-            detached_modes: SecondaryMap::new(),
+            detached_modes: NodeMap::new(),
         };
         if !document.has_errors {
             document
@@ -304,12 +303,12 @@ impl Document {
         let mut doc = Document {
             has_errors: ast.contains_error(),
             ast,
-            spans: SecondaryMap::new(),
+            spans: NodeMap::new(),
             id: next_document_id(),
             knowledge_base: knowledge_base.clone(),
-            detached_modes: SecondaryMap::new(),
+            detached_modes: NodeMap::new(),
         };
-        let mut spans = SecondaryMap::new();
+        let mut spans = NodeMap::new();
         Self::assign_spans(&doc.ast, node, doc.ast.root(), span_tree, &mut spans);
         doc.spans = spans;
         doc
@@ -636,7 +635,7 @@ impl Document {
         syntax: &SyntaxNode,
         id: RawNodeId,
         span_tree: &SpanTree,
-        out: &mut SecondaryMap<RawNodeId, Span>,
+        out: &mut NodeMap<Span>,
     ) {
         out.insert(id, span_tree.span);
 
@@ -844,7 +843,7 @@ impl Document {
         ast_args: &[ArgumentSlot],
         kids: &[SpanTree],
         cursor: &mut usize,
-        out: &mut SecondaryMap<RawNodeId, Span>,
+        out: &mut NodeMap<Span>,
     ) {
         debug_assert_eq!(syntax_args.len(), ast_args.len());
         for (syntax_slot, ast_slot) in syntax_args.iter().zip(ast_args.iter()) {
@@ -1174,9 +1173,9 @@ impl<'a> NodeRef<'a> {
         match kind {
             GroupKind::Explicit => GroupKindRef::Explicit,
             GroupKind::Implicit => GroupKindRef::Implicit,
-            GroupKind::Delimited { left, right } => GroupKindRef::Delimited {
-                left: left.into(),
-                right: right.into(),
+            GroupKind::Delimited(pair) => GroupKindRef::Delimited {
+                left: (&pair.0).into(),
+                right: (&pair.1).into(),
             },
             GroupKind::InlineMath => GroupKindRef::InlineMath,
         }
@@ -1334,16 +1333,16 @@ impl<'a> From<&'a ArgumentKind> for ArgKindRef<'a> {
             ArgumentKind::Optional => Self::Optional,
             ArgumentKind::Star => Self::Star,
             ArgumentKind::Group => Self::Group,
-            ArgumentKind::Until { close } => Self::Until {
-                close: close.into(),
+            ArgumentKind::Until(close) => Self::Until {
+                close: close.as_ref().into(),
             },
-            ArgumentKind::Delimited { open, close } => Self::Delimited {
-                open: open.into(),
-                close: close.into(),
+            ArgumentKind::Delimited(pair) => Self::Delimited {
+                open: (&pair.0).into(),
+                close: (&pair.1).into(),
             },
-            ArgumentKind::Paired { open, close } => Self::Paired {
-                open: open.into(),
-                close: close.into(),
+            ArgumentKind::Paired(pair) => Self::Paired {
+                open: (&pair.0).into(),
+                close: (&pair.1).into(),
             },
         }
     }

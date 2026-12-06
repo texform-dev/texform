@@ -8,9 +8,9 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+ecow.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
-slotmap.workspace = true
 tsify-next = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true, optional = true }
 

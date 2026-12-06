@@ -40,8 +40,8 @@ define_rule! {
             let body = cx.for_rule(Self::KEY).mandatory_math_content(&command.args[0], r"\substack", "body")?;
             let body = environment_body(cx, body);
             let replacement = Node::Environment {
-                name: ams::env::SUBARRAY.name.to_string(),
-                args: vec![center_column_arg()],
+                name: ams::env::SUBARRAY.name.into(),
+                args: Box::from([center_column_arg()]),
                 known: true,
                 body,
             };
@@ -63,7 +63,7 @@ fn environment_body(cx: &mut crate::rewrite::rule_context::RuleContext<'_>, body
 fn center_column_arg() -> Option<Argument> {
     Some(Argument::from_value(
         ArgumentKind::Mandatory,
-        ArgumentValue::Column("c".to_string()),
+        ArgumentValue::Column("c".into()),
     ))
 }
 

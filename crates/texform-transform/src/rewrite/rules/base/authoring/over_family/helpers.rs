@@ -30,7 +30,7 @@ pub(super) fn dimension_arg(
 ) -> Result<String, RuleError> {
     match slot {
         Some(arg) if arg.kind == ArgumentKind::Mandatory => match &arg.value {
-            ArgumentValue::Dimension(value) => Ok(value.clone()),
+            ArgumentValue::Dimension(value) => Ok(value.as_str().to_owned()),
             _ => Err(cx.for_rule(rule).invalid_shape(format!("{subject} {label} should be a dimension"))),
         },
         _ => Err(cx.for_rule(rule).invalid_shape(format!("{subject} {label} should be a mandatory dimension argument"))),
@@ -40,8 +40,8 @@ pub(super) fn dimension_arg(
 pub(super) fn genfrac_args(
     left_delimiter: Delimiter,
     right_delimiter: Delimiter,
-    thickness: impl Into<String>,
-    style: impl Into<String>,
+    thickness: impl Into<crate::ast::AstStr>,
+    style: impl Into<crate::ast::AstStr>,
     numerator: NodeId,
     denominator: NodeId,
 ) -> Vec<ArgumentSlot> {
@@ -80,7 +80,7 @@ pub(super) fn replace_stacked_infix(
     });
 
     if let Some(parent_id) = unwrap_parent_id {
-        cx.ast.replace_node(node_id, Node::Text(String::new()));
+        cx.ast.replace_node(node_id, Node::Text(crate::ast::AstStr::new()));
         cx.ast.replace_node(parent_id, replacement);
         cx.ast.remove_detached(node_id);
     } else {

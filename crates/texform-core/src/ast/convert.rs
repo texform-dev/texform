@@ -1,14 +1,11 @@
 //! Bidirectional conversion between [`SyntaxNode`] and [`Ast`].
 
-use std::collections::HashSet;
-
-use slotmap::{SecondaryMap, SlotMap};
 use texform_interface::syntax_node::{self, SyntaxNode};
 
-use super::Ast;
+use super::arena::{Ast, CompactParentLink};
 use super::types::{
-    Argument, ArgumentKind, ArgumentSlot, ArgumentValue, Delimiter, GroupKind, Node, NodeId,
-    ParentLink, Slot,
+    Argument, ArgumentKind, ArgumentSlot, ArgumentValue, AstStr, Delimiter, GroupKind, Node,
+    NodeId, Slot, ThinArgs,
 };
 
 impl Ast {
@@ -32,30 +29,20 @@ impl Ast {
             panic!("Ast::from_syntax_root expects SyntaxNode::Root");
         };
 
-        let mut nodes = SlotMap::with_key();
-        let mut parent = SecondaryMap::new();
-        let converted_children: Vec<NodeId> = children
-            .iter()
-            .map(|child| Self::convert_syntax_node(child, &mut nodes, &mut parent))
-            .collect();
-        let root = nodes.insert(Node::Root {
-            children: converted_children,
-            mode: *mode,
-        });
+        let estimated = (children.len() * 2 + 8).min(4096);
+        let mut ast = Self::with_capacity_and_mode(estimated, *mode);
+        let root = ast.root;
+        let mut converted_children = Vec::with_capacity(children.len());
+        for (index, child) in children.iter().enumerate() {
+            let child_id = ast.convert_syntax_node(child);
+            ast.parents[child_id.index()] =
+                Some(CompactParentLink::new(root, Slot::GroupChild(index)));
+            converted_children.push(child_id);
+        }
+        if let Node::Root { children: dst, .. } = &mut ast.slots[root.index()].node {
+            *dst = converted_children;
+        }
 
-        Self::for_each_node_edge(
-            nodes.get(root).expect("Converted node must exist"),
-            |child, slot| {
-                parent.insert(child, ParentLink { parent: root, slot });
-            },
-        );
-
-        let ast = Ast {
-            nodes,
-            parent,
-            detached_roots: HashSet::new(),
-            root,
-        };
         // `assert_invariants` is an O(n * branching) structural sanity check.
         // The freshly converted tree is correct by construction, and external
         // input is already rejected by `Document::validate_syntax` before this
@@ -97,7 +84,7 @@ impl Ast {
                     .collect(),
             },
             Node::Command { name, args, known } => SyntaxNode::Command {
-                name: name.clone(),
+                name: name.as_str().to_owned(),
                 args: args
                     .iter()
                     .map(|slot| self.to_syntax_arg_slot(slot))
@@ -110,7 +97,7 @@ impl Ast {
                 left,
                 right,
             } => SyntaxNode::Infix {
-                name: name.clone(),
+                name: name.as_str().to_owned(),
                 args: args
                     .iter()
                     .map(|slot| self.to_syntax_arg_slot(slot))
@@ -119,7 +106,7 @@ impl Ast {
                 right: Box::new(self.to_syntax_node(*right)),
             },
             Node::Declarative { name, args } => SyntaxNode::Declarative {
-                name: name.clone(),
+                name: name.as_str().to_owned(),
                 args: args
                     .iter()
                     .map(|slot| self.to_syntax_arg_slot(slot))
@@ -131,7 +118,7 @@ impl Ast {
                 known,
                 body,
             } => SyntaxNode::Environment {
-                name: name.clone(),
+                name: name.as_str().to_owned(),
                 args: args
                     .iter()
                     .map(|slot| self.to_syntax_arg_slot(slot))
@@ -149,13 +136,13 @@ impl Ast {
                 superscript: superscript.map(|node| Box::new(self.to_syntax_node(node))),
             },
             Node::Prime { count } => SyntaxNode::Prime { count: *count },
-            Node::Text(text) => SyntaxNode::Text(text.clone()),
+            Node::Text(text) => SyntaxNode::Text(text.as_str().to_owned()),
             Node::Char(ch) => SyntaxNode::Char(*ch),
             Node::ActiveSpace => SyntaxNode::ActiveSpace,
             Node::AlignmentTab => SyntaxNode::AlignmentTab,
             Node::Error { message, snippet } => SyntaxNode::Error {
-                message: message.clone(),
-                snippet: snippet.clone(),
+                message: message.to_string(),
+                snippet: snippet.to_string(),
             },
         }
     }
@@ -174,16 +161,16 @@ impl Ast {
             ArgumentKind::Optional => syntax_node::ArgumentKind::Optional,
             ArgumentKind::Star => syntax_node::ArgumentKind::Star,
             ArgumentKind::Group => syntax_node::ArgumentKind::Group,
-            ArgumentKind::Until { close } => syntax_node::ArgumentKind::Until {
+            ArgumentKind::Until(close) => syntax_node::ArgumentKind::Until {
                 close: self.to_syntax_delimiter(close),
             },
-            ArgumentKind::Delimited { open, close } => syntax_node::ArgumentKind::Delimited {
-                open: self.to_syntax_delimiter(open),
-                close: self.to_syntax_delimiter(close),
+            ArgumentKind::Delimited(pair) => syntax_node::ArgumentKind::Delimited {
+                open: self.to_syntax_delimiter(&pair.0),
+                close: self.to_syntax_delimiter(&pair.1),
             },
-            ArgumentKind::Paired { open, close } => syntax_node::ArgumentKind::Paired {
-                open: self.to_syntax_delimiter(open),
-                close: self.to_syntax_delimiter(close),
+            ArgumentKind::Paired(pair) => syntax_node::ArgumentKind::Paired {
+                open: self.to_syntax_delimiter(&pair.0),
+                close: self.to_syntax_delimiter(&pair.1),
             },
         }
     }
@@ -202,15 +189,27 @@ impl Ast {
             ArgumentValue::Delimiter(delimiter) => {
                 syntax_node::ArgumentValue::Delimiter(self.to_syntax_delimiter(delimiter))
             }
-            ArgumentValue::CSName(value) => syntax_node::ArgumentValue::CSName(value.clone()),
-            ArgumentValue::ControlSequence(value) => {
-                syntax_node::ArgumentValue::ControlSequence(value.clone())
+            ArgumentValue::CSName(value) => {
+                syntax_node::ArgumentValue::CSName(value.as_str().to_owned())
             }
-            ArgumentValue::Dimension(value) => syntax_node::ArgumentValue::Dimension(value.clone()),
-            ArgumentValue::Integer(value) => syntax_node::ArgumentValue::Integer(value.clone()),
-            ArgumentValue::Real(value) => syntax_node::ArgumentValue::Real(value.clone()),
-            ArgumentValue::KeyVal(value) => syntax_node::ArgumentValue::KeyVal(value.clone()),
-            ArgumentValue::Column(value) => syntax_node::ArgumentValue::Column(value.clone()),
+            ArgumentValue::ControlSequence(value) => {
+                syntax_node::ArgumentValue::ControlSequence(value.as_str().to_owned())
+            }
+            ArgumentValue::Dimension(value) => {
+                syntax_node::ArgumentValue::Dimension(value.as_str().to_owned())
+            }
+            ArgumentValue::Integer(value) => {
+                syntax_node::ArgumentValue::Integer(value.as_str().to_owned())
+            }
+            ArgumentValue::Real(value) => {
+                syntax_node::ArgumentValue::Real(value.as_str().to_owned())
+            }
+            ArgumentValue::KeyVal(value) => {
+                syntax_node::ArgumentValue::KeyVal(value.as_str().to_owned())
+            }
+            ArgumentValue::Column(value) => {
+                syntax_node::ArgumentValue::Column(value.as_str().to_owned())
+            }
             ArgumentValue::Boolean(value) => syntax_node::ArgumentValue::Boolean(*value),
         }
     }
@@ -219,9 +218,9 @@ impl Ast {
         match kind {
             GroupKind::Explicit => syntax_node::GroupKind::Explicit,
             GroupKind::Implicit => syntax_node::GroupKind::Implicit,
-            GroupKind::Delimited { left, right } => syntax_node::GroupKind::Delimited {
-                left: self.to_syntax_delimiter(left),
-                right: self.to_syntax_delimiter(right),
+            GroupKind::Delimited(pair) => syntax_node::GroupKind::Delimited {
+                left: self.to_syntax_delimiter(&pair.0),
+                right: self.to_syntax_delimiter(&pair.1),
             },
             GroupKind::InlineMath => syntax_node::GroupKind::InlineMath,
         }
@@ -231,17 +230,13 @@ impl Ast {
         match delimiter {
             Delimiter::None => syntax_node::Delimiter::None,
             Delimiter::Char(ch) => syntax_node::Delimiter::Char(*ch),
-            Delimiter::Control(name) => {
-                syntax_node::Delimiter::Control(Box::leak(name.clone().into_boxed_str()))
-            }
+            Delimiter::Control(name) => syntax_node::Delimiter::Control(Box::leak(
+                name.as_str().to_owned().into_boxed_str(),
+            )),
         }
     }
 
-    fn convert_syntax_node(
-        node: &SyntaxNode,
-        nodes: &mut SlotMap<NodeId, Node>,
-        parent: &mut SecondaryMap<NodeId, ParentLink>,
-    ) -> NodeId {
+    fn convert_syntax_node(&mut self, node: &SyntaxNode) -> NodeId {
         // Conversion constructs child nodes first, then inserts the current
         // node, then wires direct parent links immediately. That keeps the
         // transformation local and avoids a second global rebuild pass over the
@@ -255,109 +250,118 @@ impl Ast {
                 kind,
                 children,
             } => {
-                let converted_children: Vec<NodeId> = children
-                    .iter()
-                    .map(|child| Self::convert_syntax_node(child, nodes, parent))
-                    .collect();
+                let mut converted_children = Vec::with_capacity(children.len());
+                for child in children {
+                    converted_children.push(self.convert_syntax_node(child));
+                }
                 Node::Group {
                     children: converted_children,
                     kind: Self::convert_group_kind(kind),
                     mode: *mode,
                 }
             }
-            SyntaxNode::Command { name, args, known } => Node::Command {
-                name: name.clone(),
-                args: args
-                    .iter()
-                    .map(|slot| Self::convert_argument_slot(slot, nodes, parent))
-                    .collect(),
-                known: *known,
-            },
+            SyntaxNode::Command { name, args, known } => {
+                let mut converted_args = Vec::with_capacity(args.len());
+                for slot in args {
+                    converted_args.push(self.convert_argument_slot(slot));
+                }
+                Node::Command {
+                    name: AstStr::from(name.as_str()),
+                    args: converted_args,
+                    known: *known,
+                }
+            }
             SyntaxNode::Infix {
                 name,
                 args,
                 left,
                 right,
-            } => Node::Infix {
-                name: name.clone(),
-                args: args
-                    .iter()
-                    .map(|slot| Self::convert_argument_slot(slot, nodes, parent))
-                    .collect(),
-                left: Self::convert_syntax_node(left, nodes, parent),
-                right: Self::convert_syntax_node(right, nodes, parent),
-            },
-            SyntaxNode::Declarative { name, args } => Node::Declarative {
-                name: name.clone(),
-                args: args
-                    .iter()
-                    .map(|slot| Self::convert_argument_slot(slot, nodes, parent))
-                    .collect(),
-            },
+            } => {
+                let mut converted_args = Vec::with_capacity(args.len());
+                for slot in args {
+                    converted_args.push(self.convert_argument_slot(slot));
+                }
+                let left_id = self.convert_syntax_node(left);
+                let right_id = self.convert_syntax_node(right);
+                Node::Infix {
+                    name: AstStr::from(name.as_str()),
+                    args: ThinArgs::from_vec(converted_args),
+                    left: left_id,
+                    right: right_id,
+                }
+            }
+            SyntaxNode::Declarative { name, args } => {
+                let mut converted_args = Vec::with_capacity(args.len());
+                for slot in args {
+                    converted_args.push(self.convert_argument_slot(slot));
+                }
+                Node::Declarative {
+                    name: AstStr::from(name.as_str()),
+                    args: converted_args,
+                }
+            }
             SyntaxNode::Environment {
                 name,
                 args,
                 known,
                 body,
-            } => Node::Environment {
-                name: name.clone(),
-                args: args
-                    .iter()
-                    .map(|slot| Self::convert_argument_slot(slot, nodes, parent))
-                    .collect(),
-                known: *known,
-                body: Self::convert_syntax_node(body, nodes, parent),
-            },
+            } => {
+                let mut converted_args = Vec::with_capacity(args.len());
+                for slot in args {
+                    converted_args.push(self.convert_argument_slot(slot));
+                }
+                let body_id = self.convert_syntax_node(body);
+                assert!(
+                    matches!(self.node(body_id), Node::Group { .. }),
+                    "Environment body must convert to a Group node"
+                );
+                Node::Environment {
+                    name: AstStr::from(name.as_str()),
+                    args: converted_args.into_boxed_slice(),
+                    known: *known,
+                    body: body_id,
+                }
+            }
             SyntaxNode::Scripted {
                 base,
                 subscript,
                 superscript,
-            } => Node::Scripted {
-                base: Self::convert_syntax_node(base, nodes, parent),
-                subscript: subscript
+            } => {
+                let base_id = self.convert_syntax_node(base);
+                let sub_id = subscript
                     .as_ref()
-                    .map(|node| Self::convert_syntax_node(node, nodes, parent)),
-                superscript: superscript
+                    .map(|node| self.convert_syntax_node(node));
+                let sup_id = superscript
                     .as_ref()
-                    .map(|node| Self::convert_syntax_node(node, nodes, parent)),
-            },
+                    .map(|node| self.convert_syntax_node(node));
+                Node::Scripted {
+                    base: base_id,
+                    subscript: sub_id,
+                    superscript: sup_id,
+                }
+            }
             SyntaxNode::Error { message, snippet } => Node::Error {
-                message: message.clone(),
-                snippet: snippet.clone(),
+                message: message.as_str().into(),
+                snippet: snippet.as_str().into(),
             },
             SyntaxNode::Prime { count } => Node::Prime { count: *count },
-            SyntaxNode::Text(text) => Node::Text(text.clone()),
+            SyntaxNode::Text(text) => Node::Text(AstStr::from(text.as_str())),
             SyntaxNode::Char(ch) => Node::Char(*ch),
             SyntaxNode::ActiveSpace => Node::ActiveSpace,
             SyntaxNode::AlignmentTab => Node::AlignmentTab,
         };
 
-        let id = nodes.insert(converted_node);
-        Self::for_each_node_edge(
-            nodes.get(id).expect("Converted node must exist"),
-            |child, slot| {
-                if matches!(slot, Slot::EnvBody) {
-                    assert!(
-                        matches!(nodes.get(child), Some(Node::Group { .. })),
-                        "Environment body must convert to a Group node"
-                    );
-                }
-                parent.insert(child, ParentLink { parent: id, slot });
-            },
-        );
+        let id = self.alloc_raw(converted_node, false);
+        self.wire_children_parents(id);
 
         id
     }
 
-    fn convert_argument_slot(
-        slot: &syntax_node::ArgumentSlot,
-        nodes: &mut SlotMap<NodeId, Node>,
-        parent: &mut SecondaryMap<NodeId, ParentLink>,
-    ) -> ArgumentSlot {
+    fn convert_argument_slot(&mut self, slot: &syntax_node::ArgumentSlot) -> ArgumentSlot {
         slot.as_ref().map(|arg| Argument {
             kind: Self::convert_argument_kind(arg.kind),
             no_leading_space: arg.no_leading_space,
-            value: Self::convert_argument_value(&arg.value, nodes, parent),
+            value: self.convert_argument_value(&arg.value),
         })
     }
 
@@ -367,49 +371,59 @@ impl Ast {
             syntax_node::ArgumentKind::Optional => ArgumentKind::Optional,
             syntax_node::ArgumentKind::Star => ArgumentKind::Star,
             syntax_node::ArgumentKind::Group => ArgumentKind::Group,
-            syntax_node::ArgumentKind::Until { close } => ArgumentKind::Until {
-                close: Self::convert_delimiter(close),
-            },
-            syntax_node::ArgumentKind::Delimited { open, close } => ArgumentKind::Delimited {
-                open: Self::convert_delimiter(open),
-                close: Self::convert_delimiter(close),
-            },
-            syntax_node::ArgumentKind::Paired { open, close } => ArgumentKind::Paired {
-                open: Self::convert_delimiter(open),
-                close: Self::convert_delimiter(close),
-            },
+            syntax_node::ArgumentKind::Until { close } => {
+                ArgumentKind::Until(Box::new(Self::convert_delimiter(close)))
+            }
+            syntax_node::ArgumentKind::Delimited { open, close } => {
+                ArgumentKind::Delimited(Box::new((
+                    Self::convert_delimiter(open),
+                    Self::convert_delimiter(close),
+                )))
+            }
+            syntax_node::ArgumentKind::Paired { open, close } => ArgumentKind::Paired(Box::new((
+                Self::convert_delimiter(open),
+                Self::convert_delimiter(close),
+            ))),
         }
     }
 
-    fn convert_argument_value(
-        value: &syntax_node::ArgumentValue,
-        nodes: &mut SlotMap<NodeId, Node>,
-        parent: &mut SecondaryMap<NodeId, ParentLink>,
-    ) -> ArgumentValue {
+    fn convert_argument_value(&mut self, value: &syntax_node::ArgumentValue) -> ArgumentValue {
         match value {
             // Conversion keeps the original shape instead of wrapping single
             // content nodes in an implicit group.
             syntax_node::ArgumentValue::MathContent(node) => {
-                ArgumentValue::MathContent(Self::convert_syntax_node(node, nodes, parent))
+                ArgumentValue::MathContent(self.convert_syntax_node(node))
             }
             syntax_node::ArgumentValue::TextContent(node) => {
-                ArgumentValue::TextContent(Self::convert_syntax_node(node, nodes, parent))
+                ArgumentValue::TextContent(self.convert_syntax_node(node))
             }
             syntax_node::ArgumentValue::OperatorNameContent(node) => {
-                ArgumentValue::OperatorNameContent(Self::convert_syntax_node(node, nodes, parent))
+                ArgumentValue::OperatorNameContent(self.convert_syntax_node(node))
             }
             syntax_node::ArgumentValue::Delimiter(delimiter) => {
                 ArgumentValue::Delimiter(Self::convert_delimiter(*delimiter))
             }
-            syntax_node::ArgumentValue::CSName(name) => ArgumentValue::CSName(name.clone()),
-            syntax_node::ArgumentValue::ControlSequence(value) => {
-                ArgumentValue::ControlSequence(value.clone())
+            syntax_node::ArgumentValue::CSName(name) => {
+                ArgumentValue::CSName(AstStr::from(name.as_str()))
             }
-            syntax_node::ArgumentValue::Dimension(value) => ArgumentValue::Dimension(value.clone()),
-            syntax_node::ArgumentValue::Integer(value) => ArgumentValue::Integer(value.clone()),
-            syntax_node::ArgumentValue::Real(value) => ArgumentValue::Real(value.clone()),
-            syntax_node::ArgumentValue::KeyVal(value) => ArgumentValue::KeyVal(value.clone()),
-            syntax_node::ArgumentValue::Column(value) => ArgumentValue::Column(value.clone()),
+            syntax_node::ArgumentValue::ControlSequence(value) => {
+                ArgumentValue::ControlSequence(AstStr::from(value.as_str()))
+            }
+            syntax_node::ArgumentValue::Dimension(value) => {
+                ArgumentValue::Dimension(AstStr::from(value.as_str()))
+            }
+            syntax_node::ArgumentValue::Integer(value) => {
+                ArgumentValue::Integer(AstStr::from(value.as_str()))
+            }
+            syntax_node::ArgumentValue::Real(value) => {
+                ArgumentValue::Real(AstStr::from(value.as_str()))
+            }
+            syntax_node::ArgumentValue::KeyVal(value) => {
+                ArgumentValue::KeyVal(AstStr::from(value.as_str()))
+            }
+            syntax_node::ArgumentValue::Column(value) => {
+                ArgumentValue::Column(AstStr::from(value.as_str()))
+            }
             syntax_node::ArgumentValue::Boolean(value) => ArgumentValue::Boolean(*value),
         }
     }
@@ -418,10 +432,10 @@ impl Ast {
         match kind {
             syntax_node::GroupKind::Explicit => GroupKind::Explicit,
             syntax_node::GroupKind::Implicit => GroupKind::Implicit,
-            syntax_node::GroupKind::Delimited { left, right } => GroupKind::Delimited {
-                left: Self::convert_delimiter(*left),
-                right: Self::convert_delimiter(*right),
-            },
+            syntax_node::GroupKind::Delimited { left, right } => GroupKind::delimited(
+                Self::convert_delimiter(*left),
+                Self::convert_delimiter(*right),
+            ),
             syntax_node::GroupKind::InlineMath => GroupKind::InlineMath,
         }
     }
@@ -430,7 +444,7 @@ impl Ast {
         match delimiter {
             syntax_node::Delimiter::None => Delimiter::None,
             syntax_node::Delimiter::Char(ch) => Delimiter::Char(ch),
-            syntax_node::Delimiter::Control(name) => Delimiter::Control(name.to_string()),
+            syntax_node::Delimiter::Control(name) => Delimiter::Control(AstStr::from(name)),
         }
     }
 }

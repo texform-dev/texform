@@ -128,10 +128,10 @@ impl Document {
             } => {
                 *known =
                     conformance::command_known(&self.knowledge_base, &name, self.context_mode(raw));
-                *current = name;
+                *current = name.into();
             }
             Node::Infix { name: current, .. } | Node::Declarative { name: current, .. } => {
-                *current = name
+                *current = name.into()
             }
             _ => {
                 return Err(EditError::SlotShapeMismatch {
@@ -162,7 +162,7 @@ impl Document {
             .knowledge_base
             .lookup_env(&name, self.context_mode(raw))
             .is_some();
-        *current = name;
+        *current = name.into();
         self.commit_payload(raw, proposed)
     }
 
@@ -175,7 +175,7 @@ impl Document {
                 expected: "text node",
             });
         }
-        self.commit_payload(raw, Node::Text(s.into()))
+        self.commit_payload(raw, Node::Text(s.into().into()))
     }
 
     /// Set the character of a char node.
@@ -235,10 +235,9 @@ impl Document {
             }
             let mut proposed = doc.ast.node(raw).clone();
             match &mut proposed {
-                Node::Command { args, .. }
-                | Node::Infix { args, .. }
-                | Node::Declarative { args, .. }
-                | Node::Environment { args, .. } => args[index] = slot,
+                Node::Command { args, .. } | Node::Declarative { args, .. } => args[index] = slot,
+                Node::Infix { args, .. } => args[index] = slot,
+                Node::Environment { args, .. } => args[index] = slot,
                 _ => unreachable!("argument owner was checked"),
             }
             doc.check_edited_node(raw, &proposed)?;
@@ -364,11 +363,10 @@ impl Document {
         self.check_writable()?;
         let raw = self.check_node_owner(id)?;
         let mut proposed = self.ast.node(raw).clone();
-        let args = match &mut proposed {
-            Node::Command { args, .. }
-            | Node::Infix { args, .. }
-            | Node::Declarative { args, .. }
-            | Node::Environment { args, .. } => args,
+        let args: &mut [Option<Argument>] = match &mut proposed {
+            Node::Command { args, .. } | Node::Declarative { args, .. } => args.as_mut_slice(),
+            Node::Infix { args, .. } => args.as_mut_slice(),
+            Node::Environment { args, .. } => args,
             _ => {
                 return Err(EditError::SlotShapeMismatch {
                     expected: "command-like node",
@@ -377,11 +375,7 @@ impl Document {
         };
         let slot = args.get_mut(index).ok_or(EditError::IndexOutOfBounds)?;
         let Some(Argument {
-            kind:
-                ArgumentKind::Paired {
-                    open: left,
-                    close: right,
-                },
+            kind: ArgumentKind::Paired(pair),
             ..
         }) = slot
         else {
@@ -389,7 +383,7 @@ impl Document {
                 expected: "filled paired argument",
             });
         };
-        (*left, *right) = parse_delimiters(open.as_ref(), close.as_ref())
+        **pair = parse_delimiters(open.as_ref(), close.as_ref())
             .map_err(|error| error.under(&format!("{}.arg.{index}", self.conformance_path(raw))))?;
         self.commit_payload(raw, proposed)
     }
@@ -405,7 +399,7 @@ impl Document {
         let raw = self.check_node_owner(id)?;
         let mut proposed = self.ast.node(raw).clone();
         let Node::Group {
-            kind: GroupKind::Delimited { left: l, right: r },
+            kind: GroupKind::Delimited(pair),
             ..
         } = &mut proposed
         else {
@@ -413,7 +407,7 @@ impl Document {
                 expected: "delimited group",
             });
         };
-        (*l, *r) = parse_delimiters(left.as_ref(), right.as_ref())
+        **pair = parse_delimiters(left.as_ref(), right.as_ref())
             .map_err(|error| error.under(&self.conformance_path(raw)))?;
         self.commit_payload(raw, proposed)
     }

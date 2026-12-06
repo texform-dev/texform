@@ -41,10 +41,10 @@ define_rule! {
             cx.for_rule(Self::KEY).expect_arg_len(command.args, 2, r"\buildrel")?;
             let above = match &command.args[0] {
                 Some(Argument {
-                    kind: ArgumentKind::Until { close: Delimiter::Control(name) },
+                    kind: ArgumentKind::Until(close),
                     value: ArgumentValue::MathContent(above),
                     ..
-                }) if name == "over" => *above,
+                }) if matches!(&**close, Delimiter::Control(name) if name == "over") => *above,
                 _ => return Err(cx.for_rule(Self::KEY).invalid_shape(r"\buildrel above content should end at \over")),
             };
             let operator = cx.for_rule(Self::KEY).mandatory_math_content(&command.args[1], r"\buildrel", "operator")?;

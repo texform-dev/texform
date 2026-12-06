@@ -112,28 +112,24 @@ pub struct InMode<'a> {
 pub(super) fn spec_kind(spec: &ArgSpec) -> ArgumentKind {
     let delimiter = |token: &DelimiterToken| match token {
         DelimiterToken::Char(ch) => Delimiter::Char(*ch),
-        DelimiterToken::ControlSeq(name) => Delimiter::Control(name.to_string()),
+        DelimiterToken::ControlSeq(name) => {
+            Delimiter::Control(crate::ast::AstStr::from(name.as_ref()))
+        }
     };
     match &spec.form {
         ArgForm::Standard if spec.required => ArgumentKind::Mandatory,
         ArgForm::Standard => ArgumentKind::Optional,
         ArgForm::Star => ArgumentKind::Star,
         ArgForm::Group => ArgumentKind::Group,
-        ArgForm::Until { close } => ArgumentKind::Until {
-            close: delimiter(close),
-        },
-        ArgForm::Delimited { open, close } => ArgumentKind::Delimited {
-            open: delimiter(open),
-            close: delimiter(close),
-        },
+        ArgForm::Until { close } => ArgumentKind::Until(Box::new(delimiter(close))),
+        ArgForm::Delimited { open, close } => {
+            ArgumentKind::Delimited(Box::new((delimiter(open), delimiter(close))))
+        }
         ArgForm::Paired { pairs } => {
             let (open, close) = pairs
                 .first()
                 .expect("the argspec parser requires at least one candidate pair");
-            ArgumentKind::Paired {
-                open: delimiter(open),
-                close: delimiter(close),
-            }
+            ArgumentKind::Paired(Box::new((delimiter(open), delimiter(close))))
         }
     }
 }
@@ -257,49 +253,47 @@ impl Document {
                     )
                     .into());
                 }
-                kind = ArgumentKind::Paired {
-                    open: open.into_ast(),
-                    close: close.into_ast(),
-                };
+                kind = ArgumentKind::Paired(Box::new((open.into_ast(), close.into_ast())));
                 *value
             }
             value => value,
         };
-        let value =
-            match (spec.kind, value) {
-                (ValueKind::Star, Arg::Absent) => ArgumentValue::Boolean(false),
-                (ValueKind::Star, Arg::Star(value)) => ArgumentValue::Boolean(value),
-                (_, Arg::Absent) => return Ok(None),
-                (ValueKind::Content { mode }, value) => {
-                    let id = self.content(staged, value, mode)?;
-                    match mode {
-                        ContentMode::Math => ArgumentValue::MathContent(id),
-                        ContentMode::Text => ArgumentValue::TextContent(id),
-                    }
+        let value = match (spec.kind, value) {
+            (ValueKind::Star, Arg::Absent) => ArgumentValue::Boolean(false),
+            (ValueKind::Star, Arg::Star(value)) => ArgumentValue::Boolean(value),
+            (_, Arg::Absent) => return Ok(None),
+            (ValueKind::Content { mode }, value) => {
+                let id = self.content(staged, value, mode)?;
+                match mode {
+                    ContentMode::Math => ArgumentValue::MathContent(id),
+                    ContentMode::Text => ArgumentValue::TextContent(id),
                 }
-                (ValueKind::OperatorName, value) => ArgumentValue::OperatorNameContent(
-                    self.content(staged, value, ContentMode::Math)?,
-                ),
-                (ValueKind::Delimiter, Arg::Source(value)) => {
-                    ArgumentValue::Delimiter(value.parse::<DelimiterValue>()?.into_ast())
-                }
-                (ValueKind::CSName, Arg::Source(value)) => ArgumentValue::CSName(value),
-                (ValueKind::ControlSequence, Arg::Source(value)) => {
-                    ArgumentValue::ControlSequence(value)
-                }
-                (ValueKind::Dimension, Arg::Source(value)) => ArgumentValue::Dimension(value),
-                (ValueKind::Integer, Arg::Source(value)) => ArgumentValue::Integer(value),
-                (ValueKind::Real, Arg::Source(value)) => ArgumentValue::Real(value),
-                (ValueKind::KeyVal, Arg::Source(value)) => ArgumentValue::KeyVal(value),
-                (ValueKind::Column, Arg::Source(value)) => ArgumentValue::Column(value),
-                _ => {
-                    return Err(ConformanceError::new(
-                        ConformanceRule::ArgumentValueType,
-                        "input does not match the argument value type",
-                    )
-                    .into());
-                }
-            };
+            }
+            (ValueKind::OperatorName, value) => ArgumentValue::OperatorNameContent(self.content(
+                staged,
+                value,
+                ContentMode::Math,
+            )?),
+            (ValueKind::Delimiter, Arg::Source(value)) => {
+                ArgumentValue::Delimiter(value.parse::<DelimiterValue>()?.into_ast())
+            }
+            (ValueKind::CSName, Arg::Source(value)) => ArgumentValue::CSName(value.into()),
+            (ValueKind::ControlSequence, Arg::Source(value)) => {
+                ArgumentValue::ControlSequence(value.into())
+            }
+            (ValueKind::Dimension, Arg::Source(value)) => ArgumentValue::Dimension(value.into()),
+            (ValueKind::Integer, Arg::Source(value)) => ArgumentValue::Integer(value.into()),
+            (ValueKind::Real, Arg::Source(value)) => ArgumentValue::Real(value.into()),
+            (ValueKind::KeyVal, Arg::Source(value)) => ArgumentValue::KeyVal(value.into()),
+            (ValueKind::Column, Arg::Source(value)) => ArgumentValue::Column(value.into()),
+            _ => {
+                return Err(ConformanceError::new(
+                    ConformanceRule::ArgumentValueType,
+                    "input does not match the argument value type",
+                )
+                .into());
+            }
+        };
         Ok(Some(Argument {
             kind,
             value,
@@ -410,7 +404,7 @@ impl InMode<'_> {
     }
     pub fn create_text(&mut self, value: impl Into<String>) -> Result<NodeId, EditError> {
         let value = value.into();
-        self.build(|_, _| Ok(Node::Text(value)))
+        self.build(|_, _| Ok(Node::Text(value.into())))
     }
     pub fn create_active_space(&mut self) -> Result<NodeId, EditError> {
         self.build(|_, _| Ok(Node::ActiveSpace))
@@ -457,10 +451,7 @@ impl InMode<'_> {
     ) -> Result<NodeId, EditError> {
         self.group(
             ContentMode::Math,
-            GroupKind::Delimited {
-                left: left.into_ast(),
-                right: right.into_ast(),
-            },
+            GroupKind::delimited(left.into_ast(), right.into_ast()),
             children,
         )
     }
@@ -537,17 +528,20 @@ impl InMode<'_> {
             Ok(match kind {
                 CommandKind::Prefix => Node::Command {
                     known: conformance::command_known(&doc.knowledge_base, &name, mode),
-                    name,
+                    name: name.into(),
                     args,
                 },
-                CommandKind::Declarative => Node::Declarative { name, args },
+                CommandKind::Declarative => Node::Declarative {
+                    name: name.into(),
+                    args,
+                },
                 CommandKind::Infix => {
                     let (left, right) = operands.expect("infix construction supplies operands");
                     Node::Infix {
                         left: doc.content(staged, left, ContentMode::Math)?,
                         right: doc.content(staged, right, ContentMode::Math)?,
-                        name,
-                        args,
+                        name: name.into(),
+                        args: args.into(),
                     }
                 }
             })
@@ -620,8 +614,8 @@ impl InMode<'_> {
                     }
                 };
                 let node = Node::Environment {
-                    name,
-                    args,
+                    name: name.into(),
+                    args: args.into_boxed_slice(),
                     known: record.is_some(),
                     body,
                 };

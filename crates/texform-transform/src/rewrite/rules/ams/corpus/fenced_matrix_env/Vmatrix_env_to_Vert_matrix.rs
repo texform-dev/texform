@@ -50,8 +50,8 @@ define_rule! {
                 cx,
                 node_id,
                 body,
-                Delimiter::Control("Vert".to_string()),
-                Delimiter::Control("Vert".to_string()),
+                Delimiter::Control("Vert".into()),
+                Delimiter::Control("Vert".into()),
             );
             Ok(RuleEffect::Applied)
         }

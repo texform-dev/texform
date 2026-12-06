@@ -39,7 +39,7 @@ pub(super) fn rename_bare_named_function(
     cx.ast.replace_node_drop_detached_children(
         node_id,
         Node::Command {
-            name: canonical.name.to_string(),
+            name: canonical.name.into(),
             args: vec![None; slots],
             known: true,
         },

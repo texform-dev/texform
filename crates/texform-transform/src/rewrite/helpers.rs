@@ -40,7 +40,7 @@ pub fn delimiter_slot(delimiter: Delimiter) -> ArgumentSlot {
 }
 
 /// Creates a mandatory dimension argument slot.
-pub fn dimension_slot(value: impl Into<String>) -> ArgumentSlot {
+pub fn dimension_slot(value: impl Into<crate::ast::AstStr>) -> ArgumentSlot {
     Some(Argument::from_value(
         ArgumentKind::Mandatory,
         ArgumentValue::Dimension(value.into()),
@@ -48,7 +48,7 @@ pub fn dimension_slot(value: impl Into<String>) -> ArgumentSlot {
 }
 
 /// Creates a mandatory integer argument slot.
-pub fn integer_slot(value: impl Into<String>) -> ArgumentSlot {
+pub fn integer_slot(value: impl Into<crate::ast::AstStr>) -> ArgumentSlot {
     Some(Argument::from_value(
         ArgumentKind::Mandatory,
         ArgumentValue::Integer(value.into()),
@@ -74,7 +74,7 @@ pub fn star_slot(value: bool) -> ArgumentSlot {
 /// Creates a known command node with no arguments.
 pub fn bare_command_node(name: &str) -> Node {
     Node::Command {
-        name: name.to_string(),
+        name: crate::ast::AstStr::from(name),
         args: Vec::new(),
         known: true,
     }
@@ -91,7 +91,7 @@ pub fn prefix_command_node(
         }
     }
     Node::Command {
-        name: record.name.to_string(),
+        name: crate::ast::AstStr::from(record.name),
         args,
         known: true,
     }
@@ -602,7 +602,7 @@ mod tests {
         let mut ast = parse_base(r"\sum");
         let content = ast.new_node(Node::Char('x'));
         let modifier = ast.new_node(Node::Command {
-            name: "limits".to_string(),
+            name: "limits".into(),
             args: vec![mandatory_content_slot(content, ContentMode::Math)],
             known: true,
         });

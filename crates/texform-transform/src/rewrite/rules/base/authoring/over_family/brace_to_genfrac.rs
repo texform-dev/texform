@@ -45,8 +45,8 @@ define_rule! {
                 node_id,
                 &ams::cmd::GENFRAC,
                 genfrac_args(
-                    Delimiter::Control("{".to_string()),
-                    Delimiter::Control("}".to_string()),
+                    Delimiter::Control("{".into()),
+                    Delimiter::Control("}".into()),
                     "0pt",
                     "",
                     infix.left,

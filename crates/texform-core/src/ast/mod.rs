@@ -8,8 +8,8 @@
 //! - bidirectional navigation through parent links
 //! - safe structural edits without exposing raw mutable node access
 //!
-//! The AST owns all nodes in a [`slotmap::SlotMap`]. Tree edits must go
-//! through [`Ast`] methods so `nodes`, `parent`, and detached subtree tracking
+//! The AST owns all nodes in a dense generation-checked arena. Tree edits must go
+//! through [`Ast`] methods so slots, parent links, and detached subtree tracking
 //! stay consistent.
 //!
 //! # Detached Roots
@@ -28,203 +28,122 @@
 //! shape. It does not validate command signatures or argument semantics such as
 //! whether an [`ArgumentKind`] matches a particular [`ArgumentValue`].
 
+mod arena;
 mod convert;
 mod types;
 
-use std::collections::HashSet;
+use std::num::NonZeroU32;
 
-use slotmap::{SecondaryMap, SlotMap};
+use rustc_hash::FxHashSet;
 
+use arena::{CompactParentLink, DETACHED_ROOT_FLAG};
+use types::node_summary_flags;
+
+pub use arena::Ast;
+pub(crate) use arena::NodeMap;
 pub use types::{
-    Argument, ArgumentKind, ArgumentSlot, ArgumentValue, ContentMode, Delimiter, GroupKind, Node,
-    NodeId, NodeKind, ParentLink, Slot,
+    Argument, ArgumentKind, ArgumentSlot, ArgumentValue, AstStr, ContentMode, Delimiter, GroupKind,
+    Node, NodeId, NodeKind, ParentLink, Slot, ThinArgs, arg_slot_is_omitted,
 };
 
-/// Arena-backed mutable AST used by transform-oriented code.
-///
-/// Public mutation APIs intentionally avoid exposing `&mut Node` so parent links
-/// and detached subtree tracking cannot be bypassed accidentally.
-#[derive(Debug, Clone)]
-pub struct Ast {
-    nodes: SlotMap<NodeId, Node>,
-    parent: SecondaryMap<NodeId, ParentLink>,
-    // Detached roots are valid subtrees that currently live in the arena but
-    // are not attached to the main root. This lets transforms stage nodes
-    // before insertion without turning them into invisible orphans.
-    detached_roots: HashSet<NodeId>,
-    root: NodeId,
-}
-
 impl Ast {
-    /// Create an empty AST with a math-mode root node.
-    pub fn new() -> Self {
-        Self::with_root_mode(ContentMode::Math)
-    }
-
-    /// Create an empty AST whose root uses the given content mode.
-    pub fn with_root_mode(mode: ContentMode) -> Self {
-        let mut nodes = SlotMap::with_key();
-        let root = nodes.insert(Node::Root {
-            children: Vec::new(),
-            mode,
-        });
-
-        Ast {
-            nodes,
-            parent: SecondaryMap::new(),
-            detached_roots: HashSet::new(),
-            root,
-        }
-    }
-
-    /// Return the main root node of the AST.
-    pub fn root(&self) -> NodeId {
-        self.root
-    }
-
-    /// `true` when any node in the arena is an `Error` placeholder.
+    /// Fast in-place splice of a direct group child `group_id` at `parent[index]`,
+    /// replacing `group_id` with its own children and removing `group_id`.
     ///
-    /// Scans the flat node storage directly, so this is a single allocation-free
-    /// pass — unlike a tree walk through [`find`](Self::find), which allocates a
-    /// child-edge vector at every visited node.
-    pub fn contains_error(&self) -> bool {
-        self.nodes
-            .values()
-            .any(|node| matches!(node, Node::Error { .. }))
-    }
-
-    /// Return the number of nodes currently stored in the arena.
-    #[inline]
-    pub(crate) fn node_count(&self) -> usize {
-        self.nodes.len()
-    }
-
-    /// Check whether `id` still exists in the arena.
-    // FlattenGroups calls these accessors once per node. Keep them inline so the
-    // Python cdylib leaves the call inside that walk.
-    #[inline]
-    pub fn contains(&self, id: NodeId) -> bool {
-        self.nodes.contains_key(id)
-    }
-
-    /// Return the lightweight node kind for `id`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `id` is invalid.
-    pub fn kind(&self, id: NodeId) -> NodeKind {
-        self.node(id).kind()
-    }
-
-    /// Borrow the full node data for `id`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `id` is invalid.
-    // See `contains`: keep the per-node borrow in the FlattenGroups walk.
-    #[inline]
-    pub fn node(&self, id: NodeId) -> &Node {
-        self.nodes.get(id).expect("Invalid NodeId")
-    }
-
-    /// Non-panicking node borrow; returns `None` if `id` is invalid.
-    pub fn node_opt(&self, id: NodeId) -> Option<&Node> {
-        self.nodes.get(id)
-    }
-
-    /// Non-panicking mutable borrow of a [`Node::Text`] payload.
-    ///
-    /// Returns `None` if `id` is invalid or does not refer to a [`Node::Text`].
-    #[inline]
-    pub fn text_mut(&mut self, id: NodeId) -> Option<&mut String> {
-        match self.nodes.get_mut(id)? {
-            Node::Text(text) => Some(text),
-            _ => None,
-        }
-    }
-
-    /// Switch an existing brace group between [`GroupKind::Explicit`] and
-    /// [`GroupKind::Implicit`] in place without changing edges.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `kind` is not `Explicit` or `Implicit`, if `id` is invalid, or
-    /// if `id` does not refer to an `Explicit` or `Implicit` [`Node::Group`].
-    #[inline]
-    pub fn set_brace_group_kind(&mut self, id: NodeId, kind: GroupKind) {
-        assert!(
-            matches!(kind, GroupKind::Explicit | GroupKind::Implicit),
-            "set_brace_group_kind requires GroupKind::Explicit or GroupKind::Implicit"
+    /// Returns the number of children that were spliced in (0, 1, or N).
+    /// For singleton groups (the overwhelmingly common `{x}` case), this is O(1)
+    /// with zero heap allocations and no sibling reindexing.
+    pub fn splice_group_child(&mut self, parent: NodeId, index: usize, group_id: NodeId) -> usize {
+        assert!(self.contains(parent), "Invalid parent NodeId");
+        assert!(self.contains(group_id), "Invalid group NodeId");
+        assert_eq!(
+            self.parent(group_id),
+            Some(ParentLink {
+                parent,
+                slot: Slot::GroupChild(index),
+            }),
+            "group_id must be attached at parent[index]"
         );
-        match self.node_mut(id) {
-            Node::Group {
-                kind: current @ (GroupKind::Explicit | GroupKind::Implicit),
-                ..
-            } => *current = kind,
-            _ => panic!("set_brace_group_kind expects an Explicit or Implicit Group node"),
+        match &self.slots[parent.index()].node {
+            Node::Root { children, .. } | Node::Group { children, .. } => {
+                assert_eq!(
+                    children.get(index),
+                    Some(&group_id),
+                    "group child index must match parent link"
+                );
+            }
+            _ => panic!("Parent is not a root/group node"),
         }
+
+        let group_children = match &mut self.slots[group_id.index()].node {
+            Node::Group { children, .. } => std::mem::take(children),
+            _ => panic!("splice_group_child expects a Group node"),
+        };
+        let count = group_children.len();
+
+        let parent_children = match &mut self.slots[parent.index()].node {
+            Node::Root { children, .. } | Node::Group { children, .. } => children,
+            _ => unreachable!("verified parent is root/group"),
+        };
+        match count {
+            1 => {
+                // O(1) singleton replacement: swap the single child into `parent[index]`
+                // without shifting or reindexing any sibling.
+                let only_child = group_children[0];
+                parent_children[index] = only_child;
+                self.parents[only_child.index()] =
+                    Some(CompactParentLink::new(parent, Slot::GroupChild(index)));
+            }
+            0 => {
+                parent_children.remove(index);
+            }
+            _ => {
+                parent_children.splice(index..index + 1, group_children.iter().copied());
+            }
+        }
+
+        self.recycle_child_vec(group_children);
+        self.free_raw(group_id);
+        if count != 1 {
+            self.reindex_group_children(parent, index);
+        }
+
+        count
     }
 
-    /// Whether `id` is currently tracked as a detached root.
-    pub fn is_detached_root(&self, id: NodeId) -> bool {
-        self.detached_roots.contains(&id)
+    /// Fast in-place unwrap of a single-child group occupying a non-`GroupChild`
+    /// content slot (`Argument`, `Script*`, `Infix*`), returning the promoted child.
+    pub fn unwrap_single_child_slot(&mut self, group_id: NodeId) -> NodeId {
+        let ParentLink { parent, slot } = self
+            .parent(group_id)
+            .expect("group must be attached to a parent");
+        assert!(self.contains(parent), "Invalid parent NodeId");
+        let only_child = match &self.slots[group_id.index()].node {
+            Node::Group { children, .. } => {
+                assert_eq!(
+                    children.len(),
+                    1,
+                    "single-child slot unwrap requires one child"
+                );
+                children[0]
+            }
+            _ => panic!("unwrap_single_child_slot expects a Group node"),
+        };
+        self.assert_slot_shape(slot, only_child);
+        let group_children = match &mut self.slots[group_id.index()].node {
+            Node::Group { children, .. } => std::mem::take(children),
+            _ => unreachable!("verified Group node"),
+        };
+        *self.node_mut(parent).child_mut(slot) = only_child;
+        self.parents[only_child.index()] = Some(CompactParentLink::new(parent, slot));
+        self.recycle_child_vec(group_children);
+        self.free_raw(group_id);
+        only_child
     }
 
     /// Whether `target` lies in the subtree rooted at `root`, inclusive.
     pub fn subtree_contains_node(&self, root: NodeId, target: NodeId) -> bool {
         self.subtree_contains(root, target)
-    }
-
-    /// Return the parent link for `id`, if the node is attached.
-    ///
-    /// Root, detached roots, and invalid or removed IDs return `None`. Callers
-    /// that need to distinguish a valid detached root from an invalid ID should
-    /// check [`Ast::contains`] first.
-    // See `contains`: keep the per-node parent lookup in the FlattenGroups walk.
-    #[inline]
-    pub fn parent(&self, id: NodeId) -> Option<ParentLink> {
-        self.parent.get(id).copied()
-    }
-
-    /// Return the parent node ID for `id`, if attached.
-    ///
-    /// See [`Ast::parent`] for the `None` cases.
-    pub fn parent_id(&self, id: NodeId) -> Option<NodeId> {
-        self.parent(id).map(|link| link.parent)
-    }
-
-    /// Return the slot occupied by `id` in its parent, if attached.
-    ///
-    /// See [`Ast::parent`] for the `None` cases.
-    pub fn slot(&self, id: NodeId) -> Option<Slot> {
-        self.parent(id).map(|link| link.slot)
-    }
-
-    /// Return the direct children of a root/group node.
-    ///
-    /// Other node kinds return an empty slice.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `id` is invalid.
-    // See `contains`: keep the per-node child slice in the FlattenGroups walk.
-    #[inline]
-    pub fn children(&self, id: NodeId) -> &[NodeId] {
-        match self.node(id) {
-            Node::Root { children, .. } | Node::Group { children, .. } => children,
-            _ => &[],
-        }
-    }
-
-    /// Return the argument slots owned by a command-like node.
-    ///
-    /// Non-command-like nodes return an empty slice.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `id` is invalid.
-    pub fn arg_slots(&self, id: NodeId) -> &[ArgumentSlot] {
-        self.node(id).arg_slots()
     }
 
     /// Return every direct tree edge of `id` as `(child, slot)` pairs.
@@ -319,7 +238,7 @@ impl Ast {
     ///
     /// Panics if `id` is invalid.
     pub fn clone_subtree(&mut self, id: NodeId) -> NodeId {
-        self.copy_subtree_with(id, &|ast, id| ast.node(id).clone())
+        self.copy_subtree_impl(None, id, true)
     }
 
     /// Deep-copy the subtree of `source` rooted at `id` into this arena.
@@ -330,22 +249,173 @@ impl Ast {
     ///
     /// Panics if `id` is invalid in `source`.
     pub fn copy_subtree_from(&mut self, source: &Ast, id: NodeId) -> NodeId {
-        self.copy_subtree_with(id, &|_, id| source.node(id).clone())
+        self.copy_subtree_impl(Some(source), id, true)
     }
 
-    fn copy_subtree_with(&mut self, id: NodeId, read: &dyn Fn(&Ast, NodeId) -> Node) -> NodeId {
-        let mut node = match read(self, id) {
-            Node::Root { children, mode } => Node::Group {
+    /// Unified deep-copy for both self-cloning (`source = None`) and
+    /// cross-arena copying (`source = Some(src)`), using pooled child/arg
+    /// vectors and wiring freshly allocated children directly.
+    fn copy_subtree_impl(&mut self, source: Option<&Ast>, id: NodeId, detached: bool) -> NodeId {
+        let node = match source.unwrap_or(self).node(id) {
+            Node::Char(ch) => return self.alloc_raw(Node::Char(*ch), detached),
+            Node::Prime { count } => {
+                return self.alloc_raw(Node::Prime { count: *count }, detached);
+            }
+            Node::ActiveSpace => return self.alloc_raw(Node::ActiveSpace, detached),
+            Node::AlignmentTab => return self.alloc_raw(Node::AlignmentTab, detached),
+            Node::Text(text) => {
+                let text = text.clone();
+                return self.alloc_raw(Node::Text(text), detached);
+            }
+            Node::Error { message, snippet } => {
+                let node = Node::Error {
+                    message: message.clone(),
+                    snippet: snippet.clone(),
+                };
+                return self.alloc_raw(node, detached);
+            }
+            Node::Root { children, mode } => {
+                let (len, mode) = (children.len(), *mode);
+                let new_children = self.copy_children(source, id, len);
+                Node::Group {
+                    children: new_children,
+                    mode,
+                    kind: GroupKind::Implicit,
+                }
+            }
+            Node::Group {
                 children,
+                kind,
                 mode,
-                kind: GroupKind::Implicit,
-            },
-            node => node,
+            } => {
+                let (len, kind, mode) = (children.len(), kind.clone(), *mode);
+                let new_children = self.copy_children(source, id, len);
+                Node::Group {
+                    children: new_children,
+                    kind,
+                    mode,
+                }
+            }
+            Node::Scripted {
+                base,
+                subscript,
+                superscript,
+            } => {
+                let (base, subscript, superscript) = (*base, *subscript, *superscript);
+                Node::Scripted {
+                    base: self.copy_subtree_impl(source, base, false),
+                    subscript: subscript.map(|sub| self.copy_subtree_impl(source, sub, false)),
+                    superscript: superscript.map(|sup| self.copy_subtree_impl(source, sup, false)),
+                }
+            }
+            Node::Command { name, args, known } => {
+                let (name, len, known) = (name.clone(), args.len(), *known);
+                let new_args = self.copy_arg_slots(source, id, len, true);
+                Node::Command {
+                    name,
+                    args: new_args,
+                    known,
+                }
+            }
+            Node::Declarative { name, args } => {
+                let (name, len) = (name.clone(), args.len());
+                let new_args = self.copy_arg_slots(source, id, len, true);
+                Node::Declarative {
+                    name,
+                    args: new_args,
+                }
+            }
+            Node::Environment {
+                name,
+                args,
+                known,
+                body,
+            } => {
+                let (name, len, known, body) = (name.clone(), args.len(), *known, *body);
+                let new_args = self
+                    .copy_arg_slots(source, id, len, false)
+                    .into_boxed_slice();
+                let new_body = self.copy_subtree_impl(source, body, false);
+                Node::Environment {
+                    name,
+                    args: new_args,
+                    known,
+                    body: new_body,
+                }
+            }
+            Node::Infix {
+                name,
+                args,
+                left,
+                right,
+            } => {
+                let (name, len, left, right) = (name.clone(), args.len(), *left, *right);
+                let new_left = self.copy_subtree_impl(source, left, false);
+                let new_args = ThinArgs::from_vec(self.copy_arg_slots(source, id, len, false));
+                let new_right = self.copy_subtree_impl(source, right, false);
+                Node::Infix {
+                    name,
+                    args: new_args,
+                    left: new_left,
+                    right: new_right,
+                }
+            }
         };
-        for (child, slot) in Self::node_edges(&node) {
-            *node.child_mut(slot) = self.copy_subtree_with(child, read);
+        let new_id = self.alloc_raw(node, detached);
+        self.wire_children_parents(new_id);
+        new_id
+    }
+
+    fn copy_children(&mut self, source: Option<&Ast>, parent: NodeId, len: usize) -> Vec<NodeId> {
+        if len == 0 {
+            return Vec::new();
         }
-        self.new_node(node)
+        let mut out = self.take_child_vec(len);
+        for i in 0..len {
+            let child = match source.unwrap_or(self).node(parent) {
+                Node::Root { children, .. } | Node::Group { children, .. } => children[i],
+                _ => unreachable!(),
+            };
+            out.push(self.copy_subtree_impl(source, child, false));
+        }
+        out
+    }
+
+    fn copy_arg_slots(
+        &mut self,
+        source: Option<&Ast>,
+        parent: NodeId,
+        len: usize,
+        pooled: bool,
+    ) -> Vec<ArgumentSlot> {
+        if len == 0 {
+            return Vec::new();
+        }
+        let mut out = if pooled {
+            self.take_arg_vec(len)
+        } else {
+            Vec::with_capacity(len)
+        };
+        for i in 0..len {
+            let slot = match source.unwrap_or(self).node(parent) {
+                Node::Command { args, .. } | Node::Declarative { args, .. } => args[i].clone(),
+                Node::Environment { args, .. } => args[i].clone(),
+                Node::Infix { args, .. } => args[i].clone(),
+                _ => unreachable!(),
+            };
+            out.push(slot.map(|mut arg| {
+                match &mut arg.value {
+                    ArgumentValue::MathContent(child)
+                    | ArgumentValue::TextContent(child)
+                    | ArgumentValue::OperatorNameContent(child) => {
+                        *child = self.copy_subtree_impl(source, *child, false);
+                    }
+                    _ => {}
+                }
+                arg
+            }));
+        }
+        out
     }
 
     /// Return the next sibling of `id` when it is attached as a group child.
@@ -433,19 +503,50 @@ impl Ast {
             panic!("Cannot create detached root node");
         }
 
-        Self::assert_unique_direct_children(&node);
-        let direct_children = Self::node_edges(&node);
-        let id = self.nodes.insert(node);
-        self.detached_roots.insert(id);
-
-        for &(child, slot) in &direct_children {
-            self.assert_child_is_detached_root(child);
-            self.assert_no_cycle(child, id);
-            self.assert_slot_shape(slot, child);
-            self.adopt_child(id, child, slot);
+        // Fast path for leaf nodes and childless containers: zero edge checks
+        // or allocations needed.
+        if Self::has_no_direct_children(&node) {
+            return self.alloc_raw(node, true);
         }
 
+        Self::assert_unique_direct_children(&node);
+        // Validate every direct child before mutating arena state so panics
+        // leave invariants intact, without allocating a Vec for common small arities.
+        Self::for_each_node_edge(&node, |child, slot| {
+            self.assert_child_is_detached_root(child);
+            self.assert_slot_shape(slot, child);
+        });
+
+        let id = self.alloc_raw(node, true);
+        self.adopt_direct_children(id);
         id
+    }
+
+    /// Adopt every direct child of `id` into its slot without allocating for
+    /// small arities (up to 8 direct edges).
+    fn adopt_direct_children(&mut self, id: NodeId) {
+        let mut stack_buf: [(NodeId, Slot); 8] = [(id, Slot::ScriptBase); 8];
+        let mut stack_len = 0usize;
+        let mut heap_buf: Vec<(NodeId, Slot)> = Vec::new();
+        Self::for_each_node_edge(&self.slots[id.index()].node, |child, slot| {
+            if stack_len < stack_buf.len() {
+                stack_buf[stack_len] = (child, slot);
+                stack_len += 1;
+            } else {
+                if heap_buf.is_empty() {
+                    heap_buf.extend_from_slice(&stack_buf);
+                }
+                heap_buf.push((child, slot));
+            }
+        });
+        let edges: &[(NodeId, Slot)] = if heap_buf.is_empty() {
+            &stack_buf[..stack_len]
+        } else {
+            &heap_buf
+        };
+        for &(child, slot) in edges {
+            self.adopt_child(id, child, slot);
+        }
     }
 
     /// Append `child` to the end of a root/group child list.
@@ -502,7 +603,7 @@ impl Ast {
             _ => panic!("Parent is not a root/group node"),
         }
 
-        self.detached_roots.remove(&child);
+        self.clear_detached_root(child);
         self.reindex_group_children(parent, index);
     }
 
@@ -553,67 +654,83 @@ impl Ast {
     /// New children may be detached roots or existing direct children of the
     /// same parent. Removed children are preserved as detached roots.
     pub fn replace_children(&mut self, parent: NodeId, children: Vec<NodeId>) -> Vec<NodeId> {
-        let old_children = match self.node(parent) {
-            Node::Root { children, .. } | Node::Group { children, .. } => children.clone(),
-            _ => panic!("Parent is not a root/group node"),
-        };
-        let old_child_set: HashSet<NodeId> = old_children.iter().copied().collect();
+        if !matches!(self.node(parent), Node::Root { .. } | Node::Group { .. }) {
+            panic!("Parent is not a root/group node");
+        }
 
-        let mut seen = HashSet::new();
-        for child in &children {
-            assert!(
-                seen.insert(*child),
-                "Node cannot reference the same child twice"
-            );
-            assert!(self.contains(*child), "Invalid child NodeId");
-            assert!(*child != self.root, "Cannot attach the AST root as a child");
-            self.assert_no_cycle(*child, parent);
+        Self::assert_unique_node_ids(children.len(), |check| {
+            for &child in &children {
+                check(child);
+            }
+        });
 
-            if old_child_set.contains(child) {
-                assert_eq!(
-                    self.parent(*child),
-                    Some(ParentLink {
-                        parent,
-                        slot: Slot::GroupChild(
-                            old_children
-                                .iter()
-                                .position(|old_child| old_child == child)
-                                .expect("old child should have an index")
-                        )
-                    }),
-                    "Can only reuse direct children of the replaced parent"
-                );
-            } else {
-                self.assert_child_is_detached_root(*child);
+        for &child in &children {
+            assert!(self.contains(child), "Invalid child NodeId");
+            assert!(child != self.root, "Cannot attach the AST root as a child");
+
+            match self.parents[child.index()].map(CompactParentLink::unpack) {
+                Some(ParentLink {
+                    parent: current_parent,
+                    slot: Slot::GroupChild(_),
+                }) if current_parent == parent => {
+                    // Existing direct child of `parent`: cannot create a cycle.
+                }
+                Some(_) => {
+                    panic!("Can only reuse direct children of the replaced parent");
+                }
+                None => {
+                    self.assert_child_is_detached_root(child);
+                    self.assert_no_cycle(child, parent);
+                }
             }
         }
 
-        let new_child_set: HashSet<NodeId> = children.iter().copied().collect();
-        let removed: Vec<NodeId> = old_children
-            .iter()
-            .copied()
-            .filter(|child| !new_child_set.contains(child))
-            .collect();
-
-        for child in &removed {
-            self.release_child_as_detached_root(*child);
-        }
-        for child in &children {
-            self.detached_roots.remove(child);
-        }
-
-        match self.node_mut(parent) {
+        let old_children = match self.node_mut(parent) {
             Node::Root {
-                children: old_children,
+                children: slot_children,
                 ..
             }
             | Node::Group {
-                children: old_children,
+                children: slot_children,
                 ..
-            } => *old_children = children,
-            _ => panic!("Parent is not a root/group node"),
+            } => std::mem::replace(slot_children, children),
+            _ => unreachable!("verified parent is root/group"),
+        };
+
+        for &child in &old_children {
+            self.release_child_as_detached_root(child);
         }
-        self.reindex_group_children(parent, 0);
+
+        // Adopt all new children directly from the installed slice (zero clone).
+        let slots = &mut self.slots;
+        let parents = &mut self.parents;
+        let detached_count = &mut self.detached_count;
+        let new_len = match &slots[parent.index()].node {
+            Node::Root { children, .. } | Node::Group { children, .. } => children.len(),
+            _ => unreachable!(),
+        };
+        for index in 0..new_len {
+            let child = match &slots[parent.index()].node {
+                Node::Root { children, .. } | Node::Group { children, .. } => children[index],
+                _ => unreachable!(),
+            };
+            let child_idx = child.index();
+            if slots[child_idx].is_detached_root() {
+                slots[child_idx].meta &= !DETACHED_ROOT_FLAG;
+                *detached_count -= 1;
+            }
+            parents[child_idx] = Some(CompactParentLink::new(parent, Slot::GroupChild(index)));
+        }
+
+        if old_children.is_empty() {
+            return Vec::new();
+        }
+        let mut removed = Vec::new();
+        for child in old_children {
+            if self.slots[child.index()].is_detached_root() {
+                removed.push(child);
+            }
+        }
         removed
     }
 
@@ -744,15 +861,13 @@ impl Ast {
         if let Some(ParentLink { slot, .. }) = link {
             self.assert_slot_shape(slot, child);
         }
-        self.parent.remove(id);
-        self.detached_roots.remove(&id);
-        let node = self.nodes.remove(id).expect("Invalid NodeId");
-        for (other, _) in Self::node_edges(&node) {
+        let node = self.free_raw(id).expect("Invalid NodeId");
+        Self::for_each_node_edge(&node, |other, _| {
             self.release_child_as_detached_root(other);
             if other != child {
                 self.remove_detached(other);
             }
-        }
+        });
         if let Some(ParentLink { parent, slot }) = link {
             *self.node_mut(parent).child_mut(slot) = child;
             self.adopt_child(parent, child, slot);
@@ -770,7 +885,8 @@ impl Ast {
     /// [`Ast::remove_detached`].
     pub fn remove_node(&mut self, id: NodeId) {
         let detached = self.detach(id);
-        self.remove_detached(detached);
+        let removed = self.remove_detached(detached);
+        self.recycle_discarded_node(removed);
     }
 
     /// Replace the node data stored at `id` while preserving the same [`NodeId`].
@@ -819,50 +935,36 @@ impl Ast {
 
         Self::assert_unique_direct_children(&new_node);
 
-        let old_edges = self.edges(id);
-        let old_children: HashSet<NodeId> = old_edges.iter().map(|(child, _)| *child).collect();
-        let new_edges = Self::node_edges(&new_node);
-        let was_detached = self.detached_roots.contains(&id);
-
-        for &(child, slot) in &new_edges {
+        // Validate every edge of `new_node` against current ownership without
+        // allocating HashSets.
+        Self::for_each_node_edge(&new_node, |child, slot| {
             self.assert_slot_shape(slot, child);
-            if old_children.contains(&child) {
-                let link = self
-                    .parent(child)
-                    .unwrap_or_else(|| panic!("Existing child is missing parent link"));
-                assert_eq!(
-                    link.parent, id,
-                    "Can only reuse direct children of the replaced node"
-                );
-            } else {
-                self.assert_child_is_detached_root(child);
-                self.assert_no_cycle(child, id);
+            match self.parent(child) {
+                Some(link) if link.parent == id => {}
+                Some(_) => panic!("Can only reuse direct children of the replaced node"),
+                None => {
+                    self.assert_child_is_detached_root(child);
+                    self.assert_no_cycle(child, id);
+                }
             }
-        }
+        });
 
-        // Children that disappear from the new node are preserved as detached
-        // roots instead of being silently orphaned or recursively deleted.
-        for &(child, _) in &old_edges {
-            if !new_edges.iter().any(|(new_child, _)| *new_child == child) {
-                self.release_child_as_detached_root(child);
-            }
-        }
+        self.summary_flags |= node_summary_flags(&new_node);
+        let was_detached = self.slots[id.index()].is_detached_root();
+        let old_node = std::mem::replace(&mut self.slots[id.index()].node, new_node);
 
-        for &(child, _) in &new_edges {
-            if !old_children.contains(&child) {
-                self.detached_roots.remove(&child);
-            }
-        }
+        // Release all old direct children as detached roots, then re-adopt the
+        // new direct children. Any old child not reused stays a detached root.
+        Self::for_each_node_edge(&old_node, |child, _| {
+            self.release_child_as_detached_root(child);
+        });
 
-        let old_node = std::mem::replace(self.node_mut(id), new_node);
-        for (child, slot) in new_edges {
-            self.parent.insert(child, ParentLink { parent: id, slot });
-        }
+        self.adopt_direct_children(id);
 
         if was_detached {
-            self.detached_roots.insert(id);
+            self.mark_detached_root(id);
         } else {
-            self.detached_roots.remove(&id);
+            self.clear_detached_root(id);
         }
 
         old_node
@@ -1061,14 +1163,19 @@ impl Ast {
         if !self.contains(id) {
             panic!("Invalid NodeId");
         }
-        if self.parent(id).is_some() {
+        if self.parents[id.index()].is_some() {
             panic!("Can only remove detached roots");
         }
-        if !self.detached_roots.remove(&id) {
+        if !self.slots[id.index()].is_detached_root() {
             panic!("Node is not a detached root");
         }
 
-        let mut postorder = Vec::new();
+        // Fast path for leaf nodes and empty containers: avoid allocating a Vec.
+        if Self::has_no_direct_children(&self.slots[id.index()].node) {
+            return self.free_raw(id).expect("Detached root must exist");
+        }
+
+        let mut postorder = self.take_child_vec(8);
         self.collect_postorder(id, &mut postorder);
 
         for node_id in postorder
@@ -1076,13 +1183,13 @@ impl Ast {
             .copied()
             .take(postorder.len().saturating_sub(1))
         {
-            self.parent.remove(node_id);
-            self.detached_roots.remove(&node_id);
-            self.nodes.remove(node_id);
+            if let Some(removed) = self.free_raw(node_id) {
+                self.recycle_discarded_node(removed);
+            }
         }
+        self.recycle_child_vec(postorder);
 
-        self.parent.remove(id);
-        self.nodes.remove(id).expect("Detached root must exist")
+        self.free_raw(id).expect("Detached root must exist")
     }
 
     /// Assert all structural invariants of the AST.
@@ -1111,33 +1218,61 @@ impl Ast {
             "Root node must not have a parent"
         );
         assert!(
-            !self.detached_roots.contains(&self.root),
+            !self.is_detached_root(self.root),
             "Root node cannot be a detached root"
         );
 
-        for (id, node) in self.nodes.iter() {
-            if matches!(node, Node::Root { .. }) {
+        let mut occupied_count = 0usize;
+        let mut detached_roots_list = Vec::new();
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if !slot.is_occupied() {
+                assert!(
+                    self.parents[idx].is_none(),
+                    "Vacant slot must not retain a parent link"
+                );
+                continue;
+            }
+            occupied_count += 1;
+            let id = NodeId {
+                index: idx as u32,
+                version: slot.version,
+            };
+            if matches!(slot.node, Node::Root { .. }) {
                 assert_eq!(id, self.root, "Only ast.root() may be Node::Root");
             }
-        }
-
-        for (id, link) in self.parent.iter() {
-            assert!(self.contains(id), "Parent map contains non-existent child");
-            assert!(
-                self.contains(link.parent),
-                "Parent map points to non-existent parent"
+            let required_flags = node_summary_flags(&slot.node);
+            assert_eq!(
+                self.summary_flags & required_flags,
+                required_flags,
+                "summary_flags missing bits for live node {id:?}"
             );
-            let has_edge = self
-                .edges(link.parent)
-                .into_iter()
-                .any(|(child, slot)| child == id && slot == link.slot);
-            assert!(has_edge, "Parent link must match a direct edge");
+            if slot.is_detached_root() {
+                detached_roots_list.push(id);
+            }
+            if let Some(raw_link) = self.parents[idx] {
+                let link = raw_link.unpack();
+                assert!(
+                    self.contains(link.parent),
+                    "Parent map points to non-existent parent"
+                );
+                let has_edge = self
+                    .edges(link.parent)
+                    .into_iter()
+                    .any(|(child, s)| child == id && s == link.slot);
+                assert!(has_edge, "Parent link must match a direct edge");
+            }
         }
+        assert_eq!(occupied_count, self.live_count, "live_count mismatch");
+        assert_eq!(
+            detached_roots_list.len(),
+            self.detached_count,
+            "detached_count mismatch"
+        );
 
-        let mut visited = HashSet::new();
+        let mut visited = FxHashSet::default();
         self.assert_subtree(self.root, None, &mut visited);
 
-        for detached_root in &self.detached_roots {
+        for detached_root in &detached_roots_list {
             assert!(*detached_root != self.root, "Root cannot be detached");
             assert!(self.contains(*detached_root), "Detached root must exist");
             assert!(
@@ -1147,30 +1282,49 @@ impl Ast {
             self.assert_subtree(*detached_root, None, &mut visited);
         }
 
-        for (id, _) in self.nodes.iter() {
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if !slot.is_occupied() {
+                continue;
+            }
+            let id = NodeId {
+                index: idx as u32,
+                version: slot.version,
+            };
             assert!(visited.contains(&id), "Node is orphaned or unreachable");
             if id != self.root && self.parent(id).is_none() {
                 assert!(
-                    self.detached_roots.contains(&id),
+                    self.is_detached_root(id),
                     "Rootless nodes must be tracked as detached roots"
                 );
             }
         }
     }
 
-    fn node_mut(&mut self, id: NodeId) -> &mut Node {
-        self.nodes.get_mut(id).expect("Invalid NodeId")
+    #[inline]
+    fn has_no_direct_children(node: &Node) -> bool {
+        match node {
+            Node::Prime { .. }
+            | Node::Text(_)
+            | Node::Char(_)
+            | Node::ActiveSpace
+            | Node::AlignmentTab
+            | Node::Error { .. } => true,
+            Node::Root { children, .. } | Node::Group { children, .. } => children.is_empty(),
+            Node::Command { args, .. } | Node::Declarative { args, .. } => args.is_empty(),
+            Node::Infix { .. } | Node::Environment { .. } | Node::Scripted { .. } => false,
+        }
     }
 
+    #[inline]
     fn assert_child_is_detached_root(&self, child: NodeId) {
         assert!(self.contains(child), "Invalid child NodeId");
         assert!(child != self.root, "Cannot attach the AST root as a child");
         assert!(
-            self.parent(child).is_none(),
+            self.parents[child.index()].is_none(),
             "Cannot attach child that already has a parent"
         );
         assert!(
-            self.detached_roots.contains(&child),
+            self.slots[child.index()].is_detached_root(),
             "Can only attach detached roots"
         );
     }
@@ -1183,6 +1337,7 @@ impl Ast {
         }
     }
 
+    #[inline]
     fn assert_slot_shape(&self, slot: Slot, child: NodeId) {
         if matches!(slot, Slot::EnvBody) {
             assert!(
@@ -1193,7 +1348,7 @@ impl Ast {
     }
 
     fn assert_detached_root_sequence(&self, nodes: impl IntoIterator<Item = NodeId>) {
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         for node in nodes {
             assert!(
                 seen.insert(node),
@@ -1203,16 +1358,6 @@ impl Ast {
         }
     }
 
-    fn adopt_child(&mut self, parent: NodeId, child: NodeId, slot: Slot) {
-        self.detached_roots.remove(&child);
-        self.parent.insert(child, ParentLink { parent, slot });
-    }
-
-    fn release_child_as_detached_root(&mut self, child: NodeId) {
-        self.parent.remove(child);
-        self.detached_roots.insert(child);
-    }
-
     fn take_detached_root_node(&mut self, id: NodeId) -> Node {
         if id == self.root {
             panic!("Cannot consume root node as detached replacement");
@@ -1220,45 +1365,25 @@ impl Ast {
         if !self.contains(id) {
             panic!("Invalid NodeId");
         }
-        if self.parent(id).is_some() {
+        if self.parents[id.index()].is_some() {
             panic!("Can only consume detached roots");
         }
-        if !self.detached_roots.remove(&id) {
+        if !self.slots[id.index()].is_detached_root() {
             panic!("Node is not a detached root");
         }
 
-        let node = self.nodes.remove(id).expect("Detached root must exist");
-        for (child, _) in Self::node_edges(&node) {
-            let link = self
-                .parent
-                .remove(child)
+        let node = self.free_raw(id).expect("Detached root must exist");
+        Self::for_each_node_edge(&node, |child, _| {
+            let link = self.parents[child.index()]
+                .take()
                 .expect("Detached root child should have a parent link");
             assert_eq!(
                 link.parent, id,
                 "Detached replacement child must point at the consumed root"
             );
-            self.release_child_as_detached_root(child);
-        }
+            self.mark_detached_root(child);
+        });
         node
-    }
-
-    fn reindex_group_children(&mut self, parent: NodeId, start: usize) {
-        let children = match self.node(parent) {
-            Node::Root { children, .. } | Node::Group { children, .. } => children.clone(),
-            _ => panic!("Parent is not a root/group node"),
-        };
-
-        // Group child slots store indices, so every insertion / removal requires
-        // rewriting the suffix of the parent link table.
-        for (index, child) in children.into_iter().enumerate().skip(start) {
-            self.parent.insert(
-                child,
-                ParentLink {
-                    parent,
-                    slot: Slot::GroupChild(index),
-                },
-            );
-        }
     }
 
     fn visit_preorder_impl(&self, id: NodeId, f: &mut impl FnMut(NodeId)) {
@@ -1275,7 +1400,7 @@ impl Ast {
         &self,
         id: NodeId,
         expected_parent: Option<ParentLink>,
-        visited: &mut HashSet<NodeId>,
+        visited: &mut FxHashSet<NodeId>,
     ) {
         if let Node::Prime { count } = self.node(id) {
             assert!(*count > 0, "Prime count must be greater than zero");
@@ -1316,13 +1441,53 @@ impl Ast {
         })
     }
 
+    fn assert_unique_node_ids(hint: usize, visit: impl FnOnce(&mut dyn FnMut(NodeId))) {
+        let mut stack_buf: [NodeId; 8] = [NodeId {
+            index: 0,
+            version: NonZeroU32::MIN,
+        }; 8];
+        let mut stack_len = 0usize;
+        let mut overflow: Option<FxHashSet<NodeId>> = None;
+
+        visit(&mut |child| {
+            if let Some(set) = overflow.as_mut() {
+                assert!(
+                    set.insert(child),
+                    "Node cannot reference the same child twice"
+                );
+            } else if stack_len < stack_buf.len() {
+                for &existing in &stack_buf[..stack_len] {
+                    assert!(
+                        existing != child,
+                        "Node cannot reference the same child twice"
+                    );
+                }
+                stack_buf[stack_len] = child;
+                stack_len += 1;
+            } else {
+                let mut set = FxHashSet::with_capacity_and_hasher(
+                    hint.max(stack_buf.len() + 1),
+                    Default::default(),
+                );
+                for &existing in &stack_buf {
+                    set.insert(existing);
+                }
+                assert!(
+                    set.insert(child),
+                    "Node cannot reference the same child twice"
+                );
+                overflow = Some(set);
+            }
+        });
+    }
+
     fn assert_unique_direct_children(node: &Node) {
-        let mut seen = HashSet::new();
-        Self::for_each_node_edge(node, |child, _| {
-            assert!(
-                seen.insert(child),
-                "Node cannot reference the same child twice"
-            );
+        let hint = match node {
+            Node::Root { children, .. } | Node::Group { children, .. } => children.len(),
+            _ => 0,
+        };
+        Self::assert_unique_node_ids(hint, |check| {
+            Self::for_each_node_edge(node, |child, _| check(child));
         });
     }
 
@@ -1332,8 +1497,9 @@ impl Ast {
         edges
     }
 
+    #[doc(hidden)]
     #[inline]
-    fn for_each_node_edge(node: &Node, mut f: impl FnMut(NodeId, Slot)) {
+    pub fn for_each_node_edge(node: &Node, mut f: impl FnMut(NodeId, Slot)) {
         let _ = Self::try_for_each_node_edge::<std::convert::Infallible>(node, |child, slot| {
             f(child, slot);
             None
@@ -1455,8 +1621,8 @@ mod tests {
     #[test]
     fn error_node_reports_error_kind() {
         let node = Node::Error {
-            message: "unexpected token".to_string(),
-            snippet: r"\frac".to_string(),
+            message: "unexpected token".into(),
+            snippet: r"\frac".into(),
         };
 
         assert_eq!(node.kind(), NodeKind::Error);
@@ -1466,8 +1632,8 @@ mod tests {
     fn error_node_is_a_leaf() {
         let mut ast = Ast::new();
         let error = ast.new_node(Node::Error {
-            message: "bad".to_string(),
-            snippet: "x".to_string(),
+            message: "bad".into(),
+            snippet: "x".into(),
         });
         ast.append_child(ast.root(), error);
 
@@ -1479,8 +1645,8 @@ mod tests {
     fn clone_subtree_clones_error_node() {
         let mut ast = Ast::new();
         let error = ast.new_node(Node::Error {
-            message: "bad".to_string(),
-            snippet: "x".to_string(),
+            message: "bad".into(),
+            snippet: "x".into(),
         });
 
         let cloned = ast.clone_subtree(error);
@@ -1489,8 +1655,8 @@ mod tests {
         assert_eq!(
             ast.node(cloned),
             &Node::Error {
-                message: "bad".to_string(),
-                snippet: "x".to_string(),
+                message: "bad".into(),
+                snippet: "x".into(),
             }
         );
         ast.assert_invariants();
@@ -1519,8 +1685,8 @@ mod tests {
         assert_eq!(
             ast.node(children[1]),
             &Node::Error {
-                message: "unexpected".to_string(),
-                snippet: r"\bad".to_string(),
+                message: "unexpected".into(),
+                snippet: r"\bad".into(),
             }
         );
         ast.assert_invariants();
@@ -1530,11 +1696,13 @@ mod tests {
     #[should_panic(expected = "Only ast.root() may be Node::Root")]
     fn assert_invariants_rejects_additional_root_nodes() {
         let mut ast = Ast::new();
-        let extra_root = ast.nodes.insert(Node::Root {
-            children: Vec::new(),
-            mode: ContentMode::Math,
-        });
-        ast.detached_roots.insert(extra_root);
+        let _extra_root = ast.alloc_raw(
+            Node::Root {
+                children: Vec::new(),
+                mode: ContentMode::Math,
+            },
+            true,
+        );
 
         ast.assert_invariants();
     }
@@ -1550,7 +1718,7 @@ mod tests {
         });
         let denominator = ast.new_node(Node::Char('t'));
         let frac = ast.new_node(Node::Command {
-            name: "frac".to_string(),
+            name: "frac".into(),
             args: vec![
                 Some(Argument {
                     kind: ArgumentKind::Mandatory,
@@ -1570,7 +1738,7 @@ mod tests {
 
         assert_ne!(cloned, frac);
         assert_eq!(ast.parent(cloned), None);
-        assert!(ast.detached_roots.contains(&cloned));
+        assert!(ast.is_detached_root(cloned));
 
         let Node::Command { args, .. } = ast.node(cloned) else {
             panic!("cloned root should be a command");
@@ -1700,7 +1868,7 @@ mod tests {
         assert_eq!(removed, vec![a]);
         assert_eq!(ast.children(root), &[b, c]);
         assert_eq!(ast.parent(a), None);
-        assert!(ast.detached_roots.contains(&a));
+        assert!(ast.is_detached_root(a));
         assert_eq!(
             ast.parent(b),
             Some(super::ParentLink {
@@ -1736,8 +1904,8 @@ mod tests {
         assert_eq!(ast.children(root), &[a, d]);
         assert_eq!(ast.parent(b), None);
         assert_eq!(ast.parent(c), None);
-        assert!(ast.detached_roots.contains(&b));
-        assert!(ast.detached_roots.contains(&c));
+        assert!(ast.is_detached_root(b));
+        assert!(ast.is_detached_root(c));
         assert_eq!(ast.slot(d), Some(Slot::GroupChild(1)));
         ast.assert_invariants();
     }
@@ -1750,13 +1918,7 @@ mod tests {
         let b = ast.new_node(Node::Char('b'));
         ast.append_child(root, a);
         ast.append_child(root, b);
-        ast.parent.insert(
-            b,
-            super::ParentLink {
-                parent: root,
-                slot: Slot::GroupChild(0),
-            },
-        );
+        ast.parents[b.index()] = Some(super::CompactParentLink::new(root, Slot::GroupChild(0)));
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ast.detach(b)));
 
@@ -1788,7 +1950,7 @@ mod tests {
         ast.replace_content_child(superscript, replacement);
 
         assert_eq!(ast.parent(superscript), None);
-        assert!(ast.detached_roots.contains(&superscript));
+        assert!(ast.is_detached_root(superscript));
         assert_eq!(
             ast.parent(replacement),
             Some(super::ParentLink {
@@ -1812,8 +1974,8 @@ mod tests {
         let left = ast.new_node(Node::Char('a'));
         let right = ast.new_node(Node::Char('b'));
         let infix = ast.new_node(Node::Infix {
-            name: "over".to_string(),
-            args: Vec::new(),
+            name: "over".into(),
+            args: super::ThinArgs::new(),
             left,
             right,
         });
@@ -1823,7 +1985,7 @@ mod tests {
         ast.replace_content_child(right, replacement);
 
         assert_eq!(ast.parent(right), None);
-        assert!(ast.detached_roots.contains(&right));
+        assert!(ast.is_detached_root(right));
         assert_eq!(
             ast.parent(replacement),
             Some(super::ParentLink {
@@ -1900,7 +2062,7 @@ mod tests {
         let mut ast = Ast::new();
         let target = ast.new_node(Node::Char('x'));
         let command = ast.new_node(Node::Command {
-            name: "sqrt".to_string(),
+            name: "sqrt".into(),
             args: vec![Some(Argument {
                 kind: ArgumentKind::Mandatory,
                 no_leading_space: false,
@@ -1950,7 +2112,7 @@ mod tests {
         assert_eq!(ast.children(root), &[target]);
         assert!(ast.contains(replacement));
         assert_eq!(ast.parent(replacement), None);
-        assert!(ast.detached_roots.contains(&replacement));
+        assert!(ast.is_detached_root(replacement));
     }
 
     #[test]
@@ -1976,7 +2138,7 @@ mod tests {
         assert_eq!(ast.children(root), &[attached, target]);
         assert!(ast.contains(replacement));
         assert_eq!(ast.parent(replacement), None);
-        assert!(ast.detached_roots.contains(&replacement));
+        assert!(ast.is_detached_root(replacement));
     }
 
     #[test]
@@ -2010,7 +2172,7 @@ mod tests {
             }
         );
         assert_eq!(ast.parent(first), None);
-        assert!(ast.detached_roots.contains(&first));
+        assert!(ast.is_detached_root(first));
     }
 
     #[test]
@@ -2071,14 +2233,103 @@ mod tests {
             mode: ContentMode::Math,
         });
         let env = ast.new_node(Node::Environment {
-            name: "matrix".to_string(),
-            args: Vec::new(),
+            name: "matrix".into(),
+            args: Vec::new().into_boxed_slice(),
             known: true,
             body,
         });
         ast.append_child(ast.root(), env);
 
         ast.replace_node(body, Node::Char('x'));
+    }
+
+    #[test]
+    #[should_panic(expected = "Invalid group NodeId")]
+    fn splice_group_child_rejects_stale_group_id() {
+        let mut ast = Ast::new();
+        let root = ast.root();
+        let stale_group = ast.new_node(Node::Group {
+            children: Vec::new(),
+            kind: GroupKind::Explicit,
+            mode: ContentMode::Math,
+        });
+        ast.append_child(root, stale_group);
+        ast.remove_node(stale_group);
+
+        let x = ast.new_node(Node::Char('x'));
+        let fresh_group = ast.new_node(Node::Group {
+            children: vec![x],
+            kind: GroupKind::Explicit,
+            mode: ContentMode::Math,
+        });
+        ast.append_child(root, fresh_group);
+
+        ast.splice_group_child(root, 0, stale_group);
+    }
+
+    #[test]
+    fn splice_group_child_stale_id_does_not_steal_reused_slot_children() {
+        let mut ast = Ast::new();
+        let root = ast.root();
+        let stale_group = ast.new_node(Node::Group {
+            children: Vec::new(),
+            kind: GroupKind::Explicit,
+            mode: ContentMode::Math,
+        });
+        ast.append_child(root, stale_group);
+        ast.remove_node(stale_group);
+
+        // Allocate `fresh_group` first so it reuses `stale_group`'s exact slot index.
+        let fresh_group = ast.new_node(Node::Group {
+            children: Vec::new(),
+            kind: GroupKind::Explicit,
+            mode: ContentMode::Math,
+        });
+        assert_eq!(fresh_group.index(), stale_group.index());
+        let x = ast.new_node(Node::Char('x'));
+        ast.append_child(fresh_group, x);
+        ast.append_child(root, fresh_group);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ast.splice_group_child(root, 0, stale_group);
+        }));
+        let message = panic_message(result.expect_err("stale group_id should panic"));
+        assert!(
+            message.contains("Invalid group NodeId"),
+            "unexpected panic: {message}"
+        );
+        assert_eq!(ast.children(fresh_group), &[x]);
+        ast.assert_invariants();
+    }
+
+    #[test]
+    fn unwrap_single_child_slot_rejects_non_group_env_body_without_corrupting_ast() {
+        let mut ast = Ast::new();
+        let x = ast.new_node(Node::Char('x'));
+        let body = ast.new_node(Node::Group {
+            children: vec![x],
+            kind: GroupKind::Implicit,
+            mode: ContentMode::Math,
+        });
+        let env = ast.new_node(Node::Environment {
+            name: "matrix".into(),
+            args: Vec::new().into_boxed_slice(),
+            known: true,
+            body,
+        });
+        ast.append_child(ast.root(), env);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ast.unwrap_single_child_slot(body);
+        }));
+        let message =
+            panic_message(result.expect_err("unwrap into EnvBody with Char should panic"));
+        assert!(
+            message.contains("Environment body must be a Group node"),
+            "unexpected panic: {message}"
+        );
+        assert_eq!(ast.children(body), &[x]);
+        ast.assert_invariants();
     }
 
     #[test]
@@ -2092,8 +2343,8 @@ mod tests {
             mode: ContentMode::Math,
         });
         let env = ast.new_node(Node::Environment {
-            name: "matrix".to_string(),
-            args: Vec::new(),
+            name: "matrix".into(),
+            args: Vec::new().into_boxed_slice(),
             known: true,
             body,
         });
@@ -2179,8 +2430,8 @@ mod tests {
                 mode: ContentMode::Math,
             });
             let env = ast.new_node(Node::Environment {
-                name: "matrix".to_string(),
-                args: Vec::new(),
+                name: "matrix".into(),
+                args: Vec::new().into_boxed_slice(),
                 known: true,
                 body,
             });
@@ -2237,9 +2488,20 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "summary_flags missing bits")]
+    fn assert_invariants_rejects_missing_summary_flags() {
+        let mut ast = Ast::new();
+        let text = ast.new_node(Node::Text("hi".into()));
+        ast.append_child(ast.root(), text);
+        ast.summary_flags = 0;
+
+        ast.assert_invariants();
+    }
+
+    #[test]
     fn text_mut_and_set_brace_group_kind_preserve_invariants() {
         let mut ast = Ast::new();
-        let text = ast.new_node(Node::Text(" hello".to_string()));
+        let text = ast.new_node(Node::Text(" hello".into()));
         let ch = ast.new_node(Node::Char('x'));
         let group = ast.new_node(Node::Group {
             children: vec![text, ch],
@@ -2250,8 +2512,8 @@ mod tests {
 
         assert!(ast.text_mut(ch).is_none());
         let payload = ast.text_mut(text).expect("Node::Text should be mutable");
-        *payload = "hello".to_string();
-        assert_eq!(ast.node(text), &Node::Text("hello".to_string()));
+        *payload = "hello".into();
+        assert_eq!(ast.node(text), &Node::Text("hello".into()));
 
         ast.set_brace_group_kind(group, GroupKind::Implicit);
         assert!(matches!(
@@ -2261,6 +2523,8 @@ mod tests {
                 ..
             }
         ));
+        assert!(ast.may_have_brace_group());
+        assert!(ast.may_have_text());
         ast.assert_invariants();
     }
 

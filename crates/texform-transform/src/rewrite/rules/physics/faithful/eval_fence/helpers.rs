@@ -25,7 +25,7 @@ pub(super) fn replace_with_eval_fence(
     cx.ast.replace_node_drop_detached_children(node_id,
         Node::Group {
             children,
-            kind: GroupKind::Delimited { left, right },
+            kind: GroupKind::delimited(left, right),
             mode: ContentMode::Math,
         },
     );

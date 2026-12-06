@@ -52,13 +52,10 @@ fn rewrite_root_of(
     cx.for_rule(rule_key).expect_arg_len(root.args, 2, "\\root")?;
     let degree = match &root.args[0] {
         Some(Argument {
-            kind:
-                ArgumentKind::Until {
-                    close: Delimiter::Control(name),
-                },
+            kind: ArgumentKind::Until(close),
             value: ArgumentValue::MathContent(degree),
             ..
-        }) if name == "of" => *degree,
+        }) if matches!(&**close, Delimiter::Control(name) if name == "of") => *degree,
         _ => return Err(cx.for_rule(rule_key).invalid_shape("\\root degree should end at \\of")),
     };
     let radicand = cx.for_rule(rule_key).mandatory_math_content(&root.args[1], "\\root", "radicand")?;

@@ -54,7 +54,7 @@ pub(crate) fn rename_prefix_command_alias(
     cx.ast.replace_node(
         node_id,
         Node::Command {
-            name: canonical.name.to_string(),
+            name: crate::ast::AstStr::from(canonical.name),
             args,
             known: true,
         },
