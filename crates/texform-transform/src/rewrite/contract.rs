@@ -57,7 +57,7 @@ pub(crate) fn find_first_eliminated_violation(
     // fast linear scan when possible, and only run a preorder walk to locate
     // the first violation in the rare case one exists.
     if ast
-        .try_for_each_reachable_node(|_, node| {
+        .try_for_each_candidate(crate::ast::CandidateKind::Named, |_, node| {
             if first_node_violation(node, parse_ctx, eliminated).is_some() {
                 ControlFlow::Break(())
             } else {

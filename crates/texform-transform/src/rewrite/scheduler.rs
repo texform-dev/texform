@@ -64,7 +64,7 @@ pub(super) fn drive_fixed_point(
         //   zero-lookup preorder walk that stops as soon as all hits are ordered.
         let mut match_count = 0usize;
         let mut first_match = None;
-        let _ = ast.try_for_each_reachable_node(|id, node| {
+        let _ = ast.try_for_each_candidate(crate::ast::CandidateKind::Named, |id, node| {
             if node_target_name(node).is_some_and(|name| rules_by_name.get(name).is_some()) {
                 match_count += 1;
                 if match_count == 1 {

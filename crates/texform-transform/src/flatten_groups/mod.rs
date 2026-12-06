@@ -366,7 +366,7 @@ pub(crate) fn run_with_scratch(
 }
 
 fn has_any_candidate_brace_group(ast: &Ast, collecting: bool) -> bool {
-    ast.try_for_each_reachable_node(|id, node| {
+    ast.try_for_each_candidate(crate::ast::CandidateKind::BraceGroup, |id, node| {
         if let Node::Group {
             kind: GroupKind::Explicit | GroupKind::Implicit,
             children,

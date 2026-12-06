@@ -41,8 +41,8 @@ use rustc_hash::FxHashSet;
 use arena::{CompactParentLink, DETACHED_ROOT_FLAG};
 use types::node_summary_flags;
 
-pub use arena::Ast;
 pub(crate) use arena::NodeMap;
+pub use arena::{Ast, CandidateKind};
 pub use types::{
     Argument, ArgumentKind, ArgumentSlot, ArgumentValue, AstStr, ContentMode, Delimiter, GroupKind,
     Node, NodeId, NodeKind, ParentLink, Slot, ThinArgs, arg_slot_is_omitted,
@@ -951,7 +951,7 @@ impl Ast {
             }
         });
 
-        self.record_node(&new_node);
+        self.record_node(id.index(), &new_node);
         let was_detached = self.slots[id.index()].is_detached_root();
         let old_node = std::mem::replace(&mut self.slots[id.index()].node, new_node);
 
@@ -1242,6 +1242,7 @@ impl Ast {
             if matches!(slot.node, Node::Root { .. }) {
                 assert_eq!(id, self.root, "Only ast.root() may be Node::Root");
             }
+            self.assert_slot_summary(idx, &slot.node);
             let required_flags = node_summary_flags(&slot.node);
             assert_eq!(
                 self.summary_flags & required_flags,

@@ -475,7 +475,7 @@ fn run_once(
     // only their ancestor chains via O(1) parent links instead of a full
     // DFS over the tree.
     scratch.nodes_buf.clear();
-    let _ = ast.try_for_each_reachable_node(|id, node| {
+    let _ = ast.try_for_each_candidate(crate::ast::CandidateKind::NamedOrText, |id, node| {
         match node {
             Node::Declarative { name, args }
                 if args.is_empty() && tables.declaratives.get(name).is_some() =>

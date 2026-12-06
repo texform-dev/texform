@@ -242,6 +242,34 @@ fn recycle_node_vecs(
     }
 }
 
+/// Slot classes used by transforms that only inspect a subset of the arena.
+#[derive(Clone, Copy)]
+pub enum CandidateKind {
+    /// Commands, declaratives, infix operators, and environments.
+    Named,
+    /// Named nodes and text chunks.
+    NamedOrText,
+    /// Explicit and implicit brace groups.
+    BraceGroup,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SlotMasks {
+    named: u64,
+    text: u64,
+    braces: u64,
+}
+
+impl SlotMasks {
+    fn mask(&self, kind: CandidateKind) -> u64 {
+        match kind {
+            CandidateKind::Named => self.named,
+            CandidateKind::NamedOrText => self.named | self.text,
+            CandidateKind::BraceGroup => self.braces,
+        }
+    }
+}
+
 /// Arena-backed mutable AST used by transform-oriented code.
 ///
 /// Public mutation APIs intentionally avoid exposing `&mut Node` so parent links
@@ -256,6 +284,8 @@ pub struct Ast {
     /// Monotonic bitmask of node kinds ever inserted into this AST. Used for
     /// O(1) negative phase skipping in the transform pipeline.
     pub(super) summary_flags: u16,
+    /// Monotonic membership for 64 adjacent slots per block.
+    masks: Vec<SlotMasks>,
     symbols: SymbolSet,
     custom_names: bool,
     pub(super) root: NodeId,
@@ -297,6 +327,7 @@ impl Ast {
             live_count: 1,
             detached_count: 0,
             summary_flags: 0,
+            masks: Vec::new(),
             symbols: Default::default(),
             custom_names: false,
             root: NodeId { index: 0, version },
@@ -375,6 +406,7 @@ impl Ast {
             live_count: 0,
             detached_count: 0,
             summary_flags: 0,
+            masks: Vec::new(),
             symbols: Default::default(),
             custom_names: false,
             root: NodeId {
@@ -403,13 +435,34 @@ impl Ast {
         self.live_count = 0;
         self.detached_count = 0;
         self.summary_flags = 0;
+        self.masks.clear();
+        self.masks.shrink_to(MAX_RETAINED_SLOTS / 64);
         self.symbols = Default::default();
         self.custom_names = false;
     }
 
     #[inline]
-    pub(super) fn record_node(&mut self, node: &Node) {
-        self.summary_flags |= node_summary_flags(node);
+    pub(super) fn record_node(&mut self, index: usize, node: &Node) {
+        let flags = node_summary_flags(node);
+        self.summary_flags |= flags;
+        if flags & (AST_FLAG_COMMAND_LIKE | AST_FLAG_BRACE_GROUP | AST_FLAG_TEXT) == 0 {
+            return;
+        }
+        let block = index / 64;
+        if block >= self.masks.len() {
+            self.masks.resize(block + 1, SlotMasks::default());
+        }
+        let bit = 1 << (index % 64);
+        let masks = &mut self.masks[block];
+        if flags & AST_FLAG_BRACE_GROUP != 0 {
+            masks.braces |= bit;
+            return;
+        }
+        if flags & AST_FLAG_TEXT != 0 {
+            masks.text |= bit;
+            return;
+        }
+        masks.named |= bit;
         let name = match node {
             Node::Command { name, .. }
             | Node::Declarative { name, .. }
@@ -423,6 +476,22 @@ impl Ast {
         }
     }
 
+    pub(super) fn assert_slot_summary(&self, index: usize, node: &Node) {
+        let flags = node_summary_flags(node);
+        let block = self.masks.get(index / 64).copied().unwrap_or_default();
+        let bit = 1 << (index % 64);
+        for (flag, mask) in [
+            (AST_FLAG_COMMAND_LIKE, block.named),
+            (AST_FLAG_BRACE_GROUP, block.braces),
+            (AST_FLAG_TEXT, block.text),
+        ] {
+            assert!(
+                flags & flag == 0 || mask & bit != 0,
+                "missing candidate at slot {index}"
+            );
+        }
+    }
+
     /// A negative result rules out a match even after detach, replace, or slot reuse.
     pub fn may_contain_symbols(&self, symbols: &SymbolSet, custom: bool) -> bool {
         self.symbols.intersects(symbols) || custom && self.custom_names
@@ -431,7 +500,6 @@ impl Ast {
     /// Allocate a raw arena slot without wiring parent links or detached flags.
     #[inline]
     pub(super) fn alloc_raw(&mut self, node: Node, detached: bool) -> NodeId {
-        self.record_node(&node);
         let meta = if detached { DETACHED_ROOT_FLAG } else { 0 };
         if detached {
             self.detached_count += 1;
@@ -439,6 +507,7 @@ impl Ast {
         self.live_count += 1;
         if self.free_head != FREE_LIST_END {
             let idx = self.free_head;
+            self.record_node(idx as usize, &node);
             let slot = &mut self.slots[idx as usize];
             self.free_head = slot.meta;
             // Even vacant version -> next odd occupied version.
@@ -458,6 +527,7 @@ impl Ast {
                 "AST node count exceeds u32::MAX - 1"
             );
             let idx = self.slots.len() as u32;
+            self.record_node(idx as usize, &node);
             let version = NonZeroU32::MIN;
             self.slots.push(ArenaSlot {
                 version,
@@ -566,6 +636,37 @@ impl Ast {
         std::ops::ControlFlow::Continue(())
     }
 
+    /// Visits a conservative superset of the requested class. Replacing or removing
+    /// nodes can leave extra set bits; consumers must still check the node kind.
+    pub fn try_for_each_candidate<B>(
+        &self,
+        kind: CandidateKind,
+        mut f: impl FnMut(NodeId, &Node) -> std::ops::ControlFlow<B>,
+    ) -> std::ops::ControlFlow<B> {
+        if self.has_detached_roots() {
+            return self.try_for_each_reachable_node_slow(&mut f);
+        }
+        for (block, masks) in self.masks.iter().enumerate() {
+            let mut bits = masks.mask(kind);
+            while bits != 0 {
+                let index = block * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if let Some(slot) = self.slots.get(index)
+                    && slot.is_occupied()
+                {
+                    f(
+                        NodeId {
+                            index: index as u32,
+                            version: slot.version,
+                        },
+                        &slot.node,
+                    )?;
+                }
+            }
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+
     /// Visit every node reachable from [`Self::root`], stopping early on `Break`.
     ///
     /// Uses a flat linear scan over occupied arena slots when there are no
@@ -595,7 +696,7 @@ impl Ast {
     /// Parser fast path: append a childless node directly to the dense arena.
     #[inline]
     pub(crate) fn parser_alloc_leaf(&mut self, node: Node) -> NodeId {
-        self.record_node(&node);
+        self.record_node(self.slots.len(), &node);
         assert!(
             self.slots.len() < FREE_LIST_END as usize,
             "AST node count exceeds u32::MAX - 1"
@@ -661,6 +762,7 @@ impl Ast {
                 }
             }
         }
+        self.masks.truncate(watermark.div_ceil(64));
         self.slots.truncate(watermark);
         self.parents.truncate(watermark);
         self.live_count = watermark;
