@@ -25,7 +25,7 @@
 //! `\MoveEqLeft{}[1.5]`.
 
 use crate::ast::{
-    ArgumentKind, ArgumentSlot, ArgumentValue, Ast, ContentMode, GroupKind, Node, NodeId, Slot,
+    ArgumentSlot, Ast, ContentMode, GroupKind, Node, NodeId, Slot, arg_slot_is_omitted,
 };
 use crate::knowledge::{ArgForm, Catalog, DelimiterToken};
 use crate::parse::{is_backtracking_optional_scalar, optional_scalar_reads};
@@ -64,7 +64,17 @@ pub(crate) fn boundary_captures<'a, 'r>(
     }) else {
         return false;
     };
-    let Some(record) = catalog(mode).lookup_command(name) else {
+    // Only a command with at least one omitted trailing slot can capture a
+    // following sibling; skip catalog lookup for zero-arg and fully-supplied
+    // commands.
+    if !has_omitted_trailing_slot(args) {
+        return false;
+    }
+    let cat = catalog(mode);
+    if !cat.may_capture_trailing(name) {
+        return false;
+    }
+    let Some(record) = cat.lookup_command(name) else {
         return false;
     };
     // In math mode the serializer always writes a space between a control
@@ -115,6 +125,9 @@ pub(crate) fn environment_captures_in<'a, 'r>(
     else {
         return false;
     };
+    if !has_omitted_trailing_slot(args) {
+        return false;
+    }
     let Some(record) = catalog(mode).lookup_env(name) else {
         return false;
     };
@@ -230,54 +243,107 @@ pub(crate) fn separate_boundaries<'r>(
     ast: &mut Ast,
     catalog: impl Fn(ContentMode) -> &'r Catalog + Copy,
 ) -> Vec<NodeId> {
-    let mut separated = Vec::new();
-    let mut envs = Vec::new();
-    ast.visit_preorder(ast.root(), |id| {
-        if matches!(ast.node(id), Node::Environment { .. }) {
-            envs.push(id);
-        }
-    });
-    for env in envs {
-        let Node::Environment { body, .. } = ast.node(env) else {
-            unreachable!("preorder scan collected only environments");
-        };
-        let body = *body;
-        if environment_captures(
-            ast,
-            catalog,
-            env,
-            ast.children(body).iter(),
-            AfterEnd::Sequence(body),
-        ) {
-            let mode = sequence_mode(ast, body).unwrap_or(ContentMode::Math);
-            let separator = empty_group(ast, mode);
-            ast.insert_child(body, 0, separator);
-            separated.push(separator);
-        }
+    if !ast.may_have_omitted_arg_slot() && !ast.may_have_text() {
+        return Vec::new();
     }
-    let mut sequences = Vec::new();
-    ast.visit_preorder(ast.root(), |id| {
-        let children = match ast.node(id) {
-            Node::Root { children, .. } | Node::Group { children, .. } => children,
-            _ => return,
+
+    // Fast pre-scan: avoid allocating candidate lists or walking the tree in
+    // preorder when 0 or 1 environment/sequence can have a hazard.
+    enum Scan {
+        None,
+        Env(NodeId),
+        Seq(NodeId),
+        Many,
+    }
+    let mut scan = Scan::None;
+    let _ = ast.try_for_each_reachable_node(|id, node| {
+        let hit = match node {
+            Node::Environment {
+                args, known: true, ..
+            } if has_omitted_trailing_slot(args) => Some(Scan::Env(id)),
+            Node::Root { children, mode } | Node::Group { children, mode, .. }
+                if sequence_has_hazard_candidate(ast, children, *mode, catalog) =>
+            {
+                Some(Scan::Seq(id))
+            }
+            _ => None,
         };
-        // A boundary hazard requires a command or declarative followed by at
-        // least one sibling in the same sequence.
-        if children.len() >= 2
-            && children[..children.len() - 1].iter().any(|&child| {
-                matches!(
-                    ast.node(child),
-                    Node::Command { .. } | Node::Declarative { .. }
-                )
-            })
+        if let Some(next) = hit {
+            if matches!(scan, Scan::None) {
+                scan = next;
+            } else {
+                scan = Scan::Many;
+                return std::ops::ControlFlow::Break(());
+            }
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    let mut separated = Vec::new();
+    match scan {
+        Scan::None => return separated,
+        Scan::Env(env) => {
+            separate_env(ast, catalog, env, &mut separated);
+            return separated;
+        }
+        Scan::Seq(seq) => {
+            separate_sequence(ast, catalog, seq, &mut separated);
+            return separated;
+        }
+        Scan::Many => {}
+    }
+
+    let mut envs = Vec::new();
+    let mut sequences = Vec::new();
+
+    // Single preorder walk collecting both environments and candidate sequences.
+    ast.visit_preorder(ast.root(), |id| match ast.node(id) {
+        Node::Environment {
+            args, known: true, ..
+        } if has_omitted_trailing_slot(args) => envs.push(id),
+        Node::Root { children, mode } | Node::Group { children, mode, .. }
+            if sequence_has_hazard_candidate(ast, children, *mode, catalog) =>
         {
             sequences.push(id);
         }
+        _ => {}
     });
+
+    for env in envs {
+        separate_env(ast, catalog, env, &mut separated);
+    }
+
+    // If environment separation inserted a separator into a body that wasn't
+    // previously in `sequences`, its children are `[empty_group, ...]` which
+    // only adds a non-command prefix and cannot create a new command hazard
+    // without an existing command sibling.
     for sequence in sequences {
         separate_sequence(ast, catalog, sequence, &mut separated);
     }
     separated
+}
+
+fn separate_env<'r>(
+    ast: &mut Ast,
+    catalog: impl Fn(ContentMode) -> &'r Catalog + Copy,
+    env: NodeId,
+    separated: &mut Vec<NodeId>,
+) {
+    let Node::Environment { body, .. } = ast.node(env) else {
+        unreachable!("preorder scan collected only environments");
+    };
+    let body = *body;
+    if environment_captures(
+        ast,
+        catalog,
+        env,
+        ast.children(body).iter(),
+        AfterEnd::Sequence(body),
+    ) {
+        let mode = sequence_mode(ast, body).unwrap_or(ContentMode::Math);
+        let separator = empty_group(ast, mode);
+        ast.insert_child(body, 0, separator);
+        separated.push(separator);
+    }
 }
 
 fn separate_sequence<'r>(
@@ -292,12 +358,22 @@ fn separate_sequence<'r>(
     let mut index = 0;
     while index < ast.children(sequence).len() {
         let children = ast.children(sequence);
-        let candidate = matches!(
-            ast.node(children[index]),
-            Node::Command { .. } | Node::Declarative { .. }
-        );
+        let candidate = match ast.node(children[index]) {
+            Node::Command {
+                name,
+                args,
+                known: true,
+            }
+            | Node::Declarative { name, args } => {
+                (has_omitted_trailing_slot(args) && catalog(mode).may_capture_trailing(name))
+                    || mode == ContentMode::Text
+            }
+            Node::Command { known: false, .. } => mode == ContentMode::Text,
+            _ => false,
+        };
         let (before, after) = children.split_at(index + 1);
         if !candidate
+            || after.is_empty()
             || !sequence_boundary_hazard(
                 ast,
                 catalog,
@@ -607,10 +683,68 @@ fn bracket_content(ast: &Ast, first: NodeId, rest: impl Iterator<Item = NodeId>)
 }
 
 /// An absent star is stored as `false` rather than as an empty slot.
+#[inline]
 fn is_supplied(slot: &ArgumentSlot) -> bool {
-    slot.as_ref().is_some_and(|argument| {
-        argument.kind != ArgumentKind::Star || argument.value != ArgumentValue::Boolean(false)
-    })
+    !arg_slot_is_omitted(slot)
+}
+
+/// Whether `args` ends with an unsupplied slot (absent optional/delimited or
+/// `Star(false)`). Only such commands or environments can capture a trailing
+/// sibling.
+#[inline]
+fn has_omitted_trailing_slot(args: &[ArgumentSlot]) -> bool {
+    args.last().is_some_and(arg_slot_is_omitted)
+}
+
+/// Fast check for whether a sequence of `children` in `mode` contains any node
+/// that could trigger a command capture or text-mode space swallow.
+#[inline]
+fn sequence_has_hazard_candidate<'r>(
+    ast: &Ast,
+    children: &[NodeId],
+    mode: ContentMode,
+    catalog: impl Fn(ContentMode) -> &'r Catalog,
+) -> bool {
+    if children.len() < 2 {
+        return false;
+    }
+    if mode == ContentMode::Math && !ast.may_have_omitted_arg_slot() {
+        return false;
+    }
+    let cat = catalog(mode);
+    let last_idx = children.len() - 1;
+    for i in 0..last_idx {
+        match ast.node(children[i]) {
+            Node::Command {
+                name,
+                args,
+                known: true,
+            }
+            | Node::Declarative { name, args } => {
+                if has_omitted_trailing_slot(args) && cat.may_capture_trailing(name) {
+                    return true;
+                }
+                if mode == ContentMode::Text
+                    && matches!(
+                        ast.node(children[i + 1]),
+                        Node::Text(text) if text.starts_with(char::is_whitespace)
+                    )
+                {
+                    return true;
+                }
+            }
+            Node::Command { known: false, .. } if mode == ContentMode::Text => {
+                if matches!(
+                    ast.node(children[i + 1]),
+                    Node::Text(text) if text.starts_with(char::is_whitespace)
+                ) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Whether `node` serializes as a control word with nothing after it.

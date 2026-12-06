@@ -140,7 +140,41 @@ pub fn run(
     max_iterations: std::num::NonZeroUsize,
     recorder: &mut ReportRecorder,
 ) -> Result<bool, RewriteError> {
-    scheduler::drive_fixed_point(ast, parse_ctx, plan, max_iterations, recorder)
+    let mut candidate_nodes = Vec::new();
+    let mut hit_marks = Vec::new();
+    Ok(scheduler::drive_fixed_point(
+        ast,
+        parse_ctx,
+        plan,
+        max_iterations,
+        recorder,
+        &mut candidate_nodes,
+        &mut hit_marks,
+    )?
+    .changed)
+}
+
+/// Runs Rewrite reusing caller-owned scratch buffers, returning
+/// `(changed, no_triggers)`.
+pub(crate) fn run_with_scratch(
+    ast: &mut Ast,
+    parse_ctx: &ParseContext,
+    plan: &Plan,
+    max_iterations: std::num::NonZeroUsize,
+    recorder: &mut ReportRecorder,
+    candidate_nodes: &mut Vec<crate::ast::NodeId>,
+    hit_marks: &mut Vec<u8>,
+) -> Result<(bool, bool), RewriteError> {
+    let outcome = scheduler::drive_fixed_point(
+        ast,
+        parse_ctx,
+        plan,
+        max_iterations,
+        recorder,
+        candidate_nodes,
+        hit_marks,
+    )?;
+    Ok((outcome.changed, outcome.no_triggers))
 }
 
 #[cfg(test)]

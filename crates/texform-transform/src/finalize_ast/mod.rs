@@ -39,18 +39,28 @@ pub struct FinalizeAstReport {
 
 /// Returns whether this invocation changed the tree.
 pub fn run(ast: &mut Ast, config: &FinalizeAstConfig, recorder: &mut ReportRecorder) -> bool {
-    if !config.enabled {
+    let mut edges_buf = Vec::new();
+    run_with_scratch(ast, config, recorder, &mut edges_buf)
+}
+
+pub(crate) fn run_with_scratch(
+    ast: &mut Ast,
+    config: &FinalizeAstConfig,
+    recorder: &mut ReportRecorder,
+    edges_buf: &mut Vec<(NodeId, Slot)>,
+) -> bool {
+    if !config.enabled || !ast.may_have_text_or_prime() {
         return false;
     }
 
     // FinalizeAst only merges adjacent `Prime` nodes in math sequences and
     // normalizes `Text` nodes. Skip the mutable walk when neither can fire.
-    if !needs_finalize(ast, ast.root()) {
+    if !needs_finalize(ast) {
         return false;
     }
 
-    let mut edges_buf = Vec::new();
-    let changed = visit(ast, ast.root(), recorder, &mut edges_buf);
+    edges_buf.clear();
+    let changed = visit(ast, ast.root(), recorder, edges_buf);
     // Debug-only structural contract check. `assert_invariants` is an
     // O(n * branching) full-tree sweep, so running it on every transform made
     // long, wide formulas quadratic in release. The rewrite scheduler gates its
@@ -60,8 +70,8 @@ pub fn run(ast: &mut Ast, config: &FinalizeAstConfig, recorder: &mut ReportRecor
     changed
 }
 
-fn needs_finalize(ast: &Ast, root: NodeId) -> bool {
-    ast.try_visit_preorder(root, &mut |id| match ast.node(id) {
+fn needs_finalize(ast: &Ast) -> bool {
+    ast.try_for_each_reachable_node(|_, node| match node {
         Node::Text(_) => std::ops::ControlFlow::Break(()),
         Node::Root {
             mode: ContentMode::Math,
@@ -71,7 +81,9 @@ fn needs_finalize(ast: &Ast, root: NodeId) -> bool {
             mode: ContentMode::Math,
             children,
             ..
-        } if has_adjacent_primes(ast, children) => std::ops::ControlFlow::Break(()),
+        } if children.len() >= 2 && has_adjacent_primes(ast, children) => {
+            std::ops::ControlFlow::Break(())
+        }
         _ => std::ops::ControlFlow::Continue(()),
     })
     .is_break()
@@ -159,7 +171,7 @@ fn is_text_content_argument(ast: &Ast, node: NodeId) -> bool {
         return false;
     };
 
-    let args = ast.arg_slots(parent);
+    let args = ast.node(parent).arg_slots();
 
     matches!(
         args.get(index).and_then(|arg| arg.as_ref()),
@@ -309,7 +321,7 @@ fn collect_text_run(ast: &Ast, children: &[NodeId], start: usize) -> Option<(usi
     };
 
     let mut end = start + 1;
-    let mut joined = first.clone();
+    let mut joined = first.as_str().to_owned();
     while let Some(child) = children.get(end) {
         let Node::Text(text) = ast.node(*child) else {
             break;

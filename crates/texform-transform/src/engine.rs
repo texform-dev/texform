@@ -9,7 +9,7 @@
 //! fixed point or returns NotConverged. Eliminated-form validation runs last
 //! and is read-only.
 
-use crate::ast::Ast;
+use crate::ast::{Ast, NodeId, Slot};
 use crate::config::TransformConfig;
 use crate::context::TransformContext;
 use crate::error::TransformError;
@@ -18,14 +18,45 @@ use crate::parse::ParseContext;
 use crate::report::ReportRecorder;
 use crate::{argument_capture, finalize_ast, flatten_groups, lower_attributes, rewrite};
 
-/// Runs the pipeline and returns how many boundary hazards separation removed.
-pub(crate) fn execute(
+/// Reusable scratch buffers shared across transform phases and rounds within
+/// or across transform calls, avoiding repeated Vec allocations and frees.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct TransformScratch {
+    pub(crate) edges_buf: Vec<(NodeId, Slot)>,
+    pub(crate) nodes_buf: Vec<NodeId>,
+    pub(crate) relevant_buf: Vec<u8>,
+    pub(crate) candidate_nodes: Vec<NodeId>,
+}
+
+fn reset_pool_vec<T>(buf: &mut Vec<T>) {
+    const MAX_RETAINED: usize = 4096;
+    buf.clear();
+    if buf.capacity() > MAX_RETAINED {
+        buf.shrink_to(MAX_RETAINED);
+    }
+}
+
+impl TransformScratch {
+    /// Clear buffers and cap retained capacities before returning to a pool.
+    pub fn clear_for_pool(&mut self) {
+        reset_pool_vec(&mut self.edges_buf);
+        reset_pool_vec(&mut self.nodes_buf);
+        reset_pool_vec(&mut self.relevant_buf);
+        reset_pool_vec(&mut self.candidate_nodes);
+    }
+}
+
+/// Runs the pipeline reusing caller-owned scratch buffers and returns how many
+/// boundary hazards separation removed.
+pub(crate) fn execute_with_scratch(
     tctx: &TransformContext,
     ast: &mut Ast,
     parse_ctx: &ParseContext,
     cfg: &TransformConfig,
     flatten_groups_overlay: Option<&FlattenGroupsGuardsOverlay>,
     recorder: &mut ReportRecorder,
+    scratch: &mut TransformScratch,
 ) -> Result<usize, TransformError> {
     execute_with(
         tctx,
@@ -35,6 +66,7 @@ pub(crate) fn execute(
         flatten_groups_overlay,
         recorder,
         true,
+        scratch,
     )
 }
 
@@ -47,6 +79,7 @@ pub(crate) fn execute_without_separation(
     parse_ctx: &ParseContext,
 ) -> Result<(), TransformError> {
     let mut recorder = ReportRecorder::disabled();
+    let mut scratch = TransformScratch::default();
     execute_with(
         tctx,
         ast,
@@ -55,10 +88,12 @@ pub(crate) fn execute_without_separation(
         None,
         &mut recorder,
         false,
+        &mut scratch,
     )
     .map(drop)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_with(
     tctx: &TransformContext,
     ast: &mut Ast,
@@ -67,6 +102,7 @@ fn execute_with(
     flatten_groups_overlay: Option<&FlattenGroupsGuardsOverlay>,
     recorder: &mut ReportRecorder,
     separate: bool,
+    scratch: &mut TransformScratch,
 ) -> Result<usize, TransformError> {
     const MAX_ROUNDS: usize = 8;
     recorder.record_unknown_names(ast);
@@ -84,6 +120,8 @@ fn execute_with(
     let mut seen = [None; 4];
     let mut rounds = 0;
     let mut separated = 0;
+    let mut lower_had_no_candidates = false;
+    let mut rewrite_had_no_triggers = false;
     loop {
         while enabled
             .iter()
@@ -103,21 +141,60 @@ fn execute_with(
                     continue;
                 }
                 let changed = match phase {
-                    0 => lower_attributes::run(ast, parse_ctx, &cfg.lower_attributes, recorder),
-                    1 => rewrite::run(
+                    0 => {
+                        let (changed, no_candidates) = lower_attributes::run_with_scratch(
+                            ast,
+                            parse_ctx,
+                            &cfg.lower_attributes,
+                            recorder,
+                            scratch,
+                        );
+                        lower_had_no_candidates = no_candidates;
+                        changed
+                    }
+                    1 => {
+                        let (changed, no_triggers) = rewrite::run_with_scratch(
+                            ast,
+                            parse_ctx,
+                            tctx.rewrite_plan(),
+                            cfg.rewrite.max_iterations,
+                            recorder,
+                            &mut scratch.candidate_nodes,
+                            &mut scratch.relevant_buf,
+                        )
+                        .map_err(TransformError::Rewrite)?;
+                        rewrite_had_no_triggers = no_triggers;
+                        changed
+                    }
+                    2 => finalize_ast::run_with_scratch(
+                        ast,
+                        &cfg.finalize_ast,
+                        recorder,
+                        &mut scratch.edges_buf,
+                    ),
+                    3 => flatten_groups::run_with_scratch(
                         ast,
                         parse_ctx,
-                        tctx.rewrite_plan(),
-                        cfg.rewrite.max_iterations,
+                        &guards,
                         recorder,
-                    )
-                    .map_err(TransformError::Rewrite)?,
-                    2 => finalize_ast::run(ast, &cfg.finalize_ast, recorder),
-                    3 => flatten_groups::run(ast, parse_ctx, &guards, recorder),
+                        &mut scratch.nodes_buf,
+                    ),
                     _ => unreachable!("phase index comes from the fixed schedule"),
                 };
                 if changed {
                     version += 1;
+                    if phase != 1 {
+                        rewrite_had_no_triggers = false;
+                    }
+                    if phase == 3 {
+                        // FlattenGroups only unwraps/removes groups; it never creates or
+                        // modifies declaratives, prefix commands, or text nodes.
+                        if lower_had_no_candidates {
+                            seen[0] = Some(version);
+                        }
+                    } else if phase != 0 {
+                        lower_had_no_candidates = false;
+                    }
                 }
                 seen[phase] = Some(version);
             }
@@ -136,9 +213,12 @@ fn execute_with(
         }
         separated += count;
         version += 1;
+        rewrite_had_no_triggers = false;
+        lower_had_no_candidates = false;
     }
 
     if cfg.rewrite.enabled
+        && !(rewrite_had_no_triggers && tctx.rewrite_plan().eliminated_subset_of_triggers())
         && let Some(violation) = rewrite::find_first_eliminated_violation(
             ast,
             parse_ctx,
@@ -162,8 +242,9 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::ast::{Node, NodeId};
+    use crate::config::{BuildConfig, Profile};
     use crate::flatten_groups::FlattenGroupsConfig;
-    use crate::parse::{ParseConfig, ParseContext};
+    use crate::parse::{DelimiterControlItem, ParseConfig, ParseContext, ParseContextBuilder};
     use crate::rewrite::rule_context::RuleContext;
     use crate::rewrite::{
         PackageName, Plan as RewritePlan, RewriteRule, RuleConsumes, RuleEffect, RuleKey,
@@ -204,6 +285,59 @@ pub(crate) mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn rewrite_rechecks_triggers_exposed_from_consumed_arguments() {
+        let parse_ctx = ParseContextBuilder::default()
+            .packages(&["base"])
+            .item(DelimiterControlItem::new("le"))
+            .build()
+            .expect("parse context should build");
+        let tctx =
+            TransformContext::from_build_config(BuildConfig::profile(Profile::Equiv), &parse_ctx)
+                .expect("transform context should build");
+
+        let mut plain = parse_to_ast(&parse_ctx, r"\big.\big\le");
+        let mut reported = plain.clone();
+
+        tctx.run(&mut plain, &parse_ctx)
+            .expect("plain run should succeed");
+        tctx.run_with_report(&mut reported, &parse_ctx, tctx.default_config())
+            .expect("reported run should succeed");
+
+        plain.assert_invariants();
+        reported.assert_invariants();
+        assert_eq!(serialize(&plain), r"\leq");
+        assert_eq!(serialize(&reported), r"\leq");
+        assert_eq!(plain.to_syntax_root(), reported.to_syntax_root());
+    }
+
+    #[test]
+    fn canonical_prefix_lowering_matches_between_plain_and_reported_runs() {
+        let parse_ctx = ParseContext::from_packages(&["base"]);
+        let tctx =
+            TransformContext::from_build_config(BuildConfig::profile(Profile::Equiv), &parse_ctx)
+                .expect("transform context should build");
+        let cfg = TransformConfig {
+            flatten_groups: FlattenGroupsConfig::DISABLED,
+            ..*tctx.default_config()
+        };
+
+        for src in [r"\sqrt[{\mathbf{x}}]{y}", r"\frac{\mathbf{x}\quad}{y}"] {
+            let mut plain = parse_to_ast(&parse_ctx, src);
+            let mut reported = plain.clone();
+
+            tctx.run_with(&mut plain, &parse_ctx, &cfg)
+                .unwrap_or_else(|err| panic!("plain run failed for {src}: {err}"));
+            tctx.run_with_report(&mut reported, &parse_ctx, &cfg)
+                .unwrap_or_else(|err| panic!("reported run failed for {src}: {err}"));
+
+            plain.assert_invariants();
+            reported.assert_invariants();
+            assert_eq!(plain.to_syntax_root(), reported.to_syntax_root(), "{src}");
+            assert_eq!(serialize(&plain), serialize(&reported), "{src}");
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::ops::ControlFlow;
 use rustc_hash::FxHashMap;
 
 use crate::ast::{Ast, Node};
+use crate::helpers::{BloomIndex, node_target_name};
 use crate::parse::ParseContext;
 use crate::rewrite::rule::{RuleTargetKey, RuleTargetKind};
 
@@ -46,32 +47,57 @@ pub(super) fn index_eliminated_by_name(
 pub(crate) fn find_first_eliminated_violation(
     ast: &Ast,
     parse_ctx: &ParseContext,
-    eliminated_by_name: &FxHashMap<&'static str, Vec<RuleTargetKey>>,
+    eliminated: &BloomIndex<Vec<RuleTargetKey>>,
 ) -> Option<ContractViolation> {
-    if eliminated_by_name.is_empty() {
+    if eliminated.is_empty() || !ast.may_have_command_like() {
         return None;
     }
 
-    match ast.try_visit_preorder(ast.root(), &mut |id| {
-        let node = ast.node(id);
-        let Some(name) = node_target_name(node) else {
-            return ControlFlow::Continue(());
-        };
-        if let Some(candidates) = eliminated_by_name.get(name) {
-            for &target in candidates {
-                if target_present_on_node(node, name, target, parse_ctx) {
-                    return ControlFlow::Break(ContractViolation {
-                        target,
-                        node_name: Some(name.to_string()),
-                    });
-                }
+    // Almost all transformed trees are violation-free; check existence via a
+    // fast linear scan when possible, and only run a preorder walk to locate
+    // the first violation in the rare case one exists.
+    if ast
+        .try_for_each_reachable_node(|_, node| {
+            if first_node_violation(node, parse_ctx, eliminated).is_some() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
             }
-        }
-        ControlFlow::Continue(())
+        })
+        .is_continue()
+    {
+        return None;
+    }
+
+    match ast.try_visit_preorder(ast.root(), &mut |id| match first_node_violation(
+        ast.node(id),
+        parse_ctx,
+        eliminated,
+    ) {
+        Some(violation) => ControlFlow::Break(violation),
+        None => ControlFlow::Continue(()),
     }) {
         ControlFlow::Break(violation) => Some(violation),
         ControlFlow::Continue(()) => None,
     }
+}
+
+#[inline]
+fn first_node_violation(
+    node: &Node,
+    parse_ctx: &ParseContext,
+    eliminated: &BloomIndex<Vec<RuleTargetKey>>,
+) -> Option<ContractViolation> {
+    let name = node_target_name(node)?;
+    let candidates = eliminated.get(name)?;
+    candidates
+        .iter()
+        .copied()
+        .find(|&target| target_present_on_node(node, name, target, parse_ctx))
+        .map(|target| ContractViolation {
+            target,
+            node_name: Some(name.to_string()),
+        })
 }
 
 /// Collects all eliminated-form contract violations currently present in `ast`.
@@ -106,17 +132,6 @@ pub fn collect_eliminated_violations(
     });
 
     violations
-}
-
-#[inline]
-fn node_target_name(node: &Node) -> Option<&str> {
-    match node {
-        Node::Command { name, .. }
-        | Node::Infix { name, .. }
-        | Node::Declarative { name, .. }
-        | Node::Environment { name, .. } => Some(name.as_str()),
-        _ => None,
-    }
 }
 
 /// Checks whether `target` (whose name already equals `name`) matches `node`
@@ -187,7 +202,7 @@ mod tests {
             },
         ];
 
-        let indexed = index_eliminated_by_name(&targets);
+        let indexed = BloomIndex::from_map(index_eliminated_by_name(&targets));
         let all_indexed = collect_eliminated_violations(&ast, &parse_ctx, &targets);
         let first = find_first_eliminated_violation(&ast, &parse_ctx, &indexed);
         assert_eq!(first, all_indexed.first().cloned());

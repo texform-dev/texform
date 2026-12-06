@@ -46,10 +46,11 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::argument_capture::{AfterEnd, environment_captures_in, sequence_boundary_hazard};
 use crate::ast::{Argument, ArgumentValue, Ast, ContentMode, GroupKind, Node, NodeId, Slot};
+use crate::helpers::{BloomIndex, is_unknown_command};
 use crate::parse::ParseContext;
 use crate::report::ReportRecorder;
 use crate::rewrite::helpers::mandatory_content_slot;
@@ -412,63 +413,134 @@ impl LowerAttributesConfig {
 pub fn run(
     ast: &mut Ast,
     parse_ctx: &ParseContext,
-    _config: &LowerAttributesConfig,
+    config: &LowerAttributesConfig,
     recorder: &mut ReportRecorder,
 ) -> bool {
-    let (mut changed, mut unsettled) = run_once(ast, parse_ctx, recorder);
+    let mut scratch = crate::engine::TransformScratch::default();
+    run_with_scratch(ast, parse_ctx, config, recorder, &mut scratch).0
+}
+
+/// Runs LowerAttributes reusing caller-owned scratch buffers.
+///
+/// Returns `(changed, no_candidates)` where `no_candidates` is `true` only
+/// when the full-tree scan proved that the AST contains no declarative,
+/// prefix command, or boundary-whitespace text node.
+pub(crate) fn run_with_scratch(
+    ast: &mut Ast,
+    parse_ctx: &ParseContext,
+    _config: &LowerAttributesConfig,
+    recorder: &mut ReportRecorder,
+    scratch: &mut crate::engine::TransformScratch,
+) -> (bool, bool) {
+    let (mut changed, mut unsettled, no_candidates) = run_once(ast, parse_ctx, recorder, scratch);
+    if no_candidates {
+        return (false, true);
+    }
     // Rare placements of enclosed units settle on a repeated pass. Only the
     // first pass reports: the repeats restate attributes it already lowered.
-    let mut scratch = ReportRecorder::disabled();
+    let mut dummy = ReportRecorder::disabled();
     for _ in 0..MAX_SETTLE_PASSES {
         if !unsettled {
             break;
         }
         let before = ast.to_syntax_root();
         let again;
-        (again, unsettled) = run_once(ast, parse_ctx, &mut scratch);
+        (again, unsettled, _) = run_once(ast, parse_ctx, &mut dummy, scratch);
         if !again || ast.to_syntax_root() == before {
             break;
         }
         changed = true;
     }
-    changed
+    (changed, false)
 }
 
 const MAX_SETTLE_PASSES: usize = 4;
 
-/// One lowering pass; returns whether it changed the tree and whether it left
-/// it unsettled.
+/// One lowering pass; returns `(changed, unsettled, no_candidates)`.
 fn run_once(
     ast: &mut Ast,
     parse_ctx: &ParseContext,
     recorder: &mut ReportRecorder,
-) -> (bool, bool) {
+    scratch: &mut crate::engine::TransformScratch,
+) -> (bool, bool, bool) {
+    if !ast.may_have_declarative() && !ast.may_have_command_like() && !ast.may_have_text() {
+        return (false, false, true);
+    }
     let tables = lookup_tables();
     let root = ast.root();
     let root_mode = ast.node(root).content_mode().unwrap_or(ContentMode::Math);
-    let mut relevant = FxHashSet::default();
-    if !mark_relevant_subtrees(ast, root, root_mode, tables, &mut relevant) {
-        return (false, false);
+    let mut has_declaratives = false;
+
+    // Single scan over reachable nodes: collect candidate nodes and mark
+    // only their ancestor chains via O(1) parent links instead of a full
+    // DFS over the tree.
+    scratch.nodes_buf.clear();
+    let _ = ast.try_for_each_reachable_node(|id, node| {
+        match node {
+            Node::Declarative { name, args }
+                if args.is_empty() && tables.declaratives.contains(name.as_str()) =>
+            {
+                has_declaratives = true;
+                scratch.nodes_buf.push(id);
+            }
+            Node::Command { name, .. } if tables.prefixes.contains(name.as_str()) => {
+                scratch.nodes_buf.push(id);
+            }
+            Node::Text(text) if text_has_boundary_whitespace(text) => {
+                scratch.nodes_buf.push(id);
+            }
+            _ => {}
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    if scratch.nodes_buf.is_empty() {
+        return (false, false, true);
     }
+    scratch.relevant_buf.clear();
+    scratch.relevant_buf.resize(ast.slot_capacity(), 0);
+    for &cand in &scratch.nodes_buf {
+        scratch.relevant_buf[cand.index()] |= REL_SELF_OR_DESC;
+        let mut cur = cand;
+        while let Some(link) = ast.parent(cur) {
+            let p = link.parent;
+            let prev = scratch.relevant_buf[p.index()];
+            scratch.relevant_buf[p.index()] = prev | REL_SELF_OR_DESC | REL_DESC_ONLY;
+            if (prev & REL_DESC_ONLY) != 0 {
+                break;
+            }
+            cur = p;
+        }
+    }
+    scratch.nodes_buf.clear();
+    scratch.edges_buf.clear();
     let mut pass = Pass {
-        relevant: Some(relevant),
+        relevant: Some(&scratch.relevant_buf),
+        has_declaratives,
         parse_ctx,
         recorder,
-        edges_buf: Vec::new(),
+        edges_buf: &mut scratch.edges_buf,
+        nodes_buf: &mut scratch.nodes_buf,
         changed: false,
         unsettled: false,
     };
     let state = AttributeState::default();
     visit_node(ast, root, state, root_mode, ListCx::ROOT, &mut pass);
-    (pass.changed, pass.unsettled)
+    (pass.changed, pass.unsettled, false)
 }
 
+const REL_SELF_OR_DESC: u8 = 1;
+const REL_DESC_ONLY: u8 = 2;
+
 struct Pass<'a> {
-    // `Some(set)` skips subtrees outside `set`; `None` visits every node (tests).
-    relevant: Option<FxHashSet<NodeId>>,
+    // Dense slot-indexed bitset (`Some(slice)` skips subtrees outside `slice`; `None` visits all in tests).
+    relevant: Option<&'a [u8]>,
+    /// Whether the AST contains any registered declarative node (or `true` when
+    /// running the full-traversal test path without pre-marking).
+    has_declaratives: bool,
     parse_ctx: &'a ParseContext,
     recorder: &'a mut ReportRecorder,
-    edges_buf: Vec<(NodeId, Slot)>,
+    edges_buf: &'a mut Vec<(NodeId, Slot)>,
+    nodes_buf: &'a mut Vec<NodeId>,
     changed: bool,
     /// The pass emitted a shape that the next pass may still normalize, so
     /// `run` repeats it.
@@ -478,9 +550,16 @@ struct Pass<'a> {
 impl Pass<'_> {
     #[inline]
     fn is_relevant(&self, node: NodeId) -> bool {
-        self.relevant
-            .as_ref()
-            .is_none_or(|relevant| relevant.contains(&node))
+        self.relevant.is_none_or(|relevant| {
+            relevant.get(node.index()).copied().unwrap_or(0) & REL_SELF_OR_DESC != 0
+        })
+    }
+
+    #[inline]
+    fn has_relevant_descendant(&self, node: NodeId) -> bool {
+        self.relevant.is_none_or(|relevant| {
+            relevant.get(node.index()).copied().unwrap_or(0) & REL_DESC_ONLY != 0
+        })
     }
 
     #[inline]
@@ -504,21 +583,6 @@ fn has_boundary_whitespace(ast: &Ast, node: NodeId) -> bool {
     matches!(ast.node(node), Node::Text(text) if text_has_boundary_whitespace(text))
 }
 
-fn is_node_relevant(node: &Node, mode: ContentMode, tables: &LookupTables) -> bool {
-    match node {
-        Node::Declarative { name, args } => {
-            args.is_empty()
-                && tables
-                    .declaratives
-                    .get(name.as_str())
-                    .is_some_and(|slot| slot.get(mode).is_some())
-        }
-        Node::Command { name, .. } => tables.prefixes.contains_key(name.as_str()),
-        Node::Text(text) => mode == ContentMode::Math && text_has_boundary_whitespace(text),
-        _ => false,
-    }
-}
-
 fn content_slot_mode(ast: &Ast, parent: NodeId, slot: Slot) -> Option<ContentMode> {
     match slot {
         Slot::GroupChild(_) => ast.node(parent).content_mode(),
@@ -538,27 +602,6 @@ fn content_slot_mode(ast: &Ast, parent: NodeId, slot: Slot) -> Option<ContentMod
         | Slot::InfixLeft
         | Slot::InfixRight => Some(ContentMode::Math),
     }
-}
-
-fn mark_relevant_subtrees(
-    ast: &Ast,
-    node: NodeId,
-    mode: ContentMode,
-    tables: &LookupTables,
-    relevant: &mut FxHashSet<NodeId>,
-) -> bool {
-    let mut is_rel = is_node_relevant(ast.node(node), mode, tables);
-    ast.for_each_edge(node, |child, slot| {
-        if let Some(child_mode) = content_slot_mode(ast, node, slot)
-            && mark_relevant_subtrees(ast, child, child_mode, tables, relevant)
-        {
-            is_rel = true;
-        }
-    });
-    if is_rel {
-        relevant.insert(node);
-    }
-    is_rel
 }
 
 /// Whether `node` can be rewritten, unwrapped, or split at its own container/slot
@@ -847,7 +890,7 @@ fn canonicalize_content_slots(
     pass: &mut Pass<'_>,
 ) {
     let base = pass.edges_buf.len();
-    ast.push_edges(parent, &mut pass.edges_buf);
+    ast.push_edges(parent, pass.edges_buf);
     let end = pass.edges_buf.len();
     let bars = bars.max(braket_bars(ast, parent, pass.parse_ctx));
     for i in base..end {
@@ -975,18 +1018,40 @@ fn process_slot(
             _ => false,
         })
     .then_some(child);
-    let nodes = match owner {
-        Some(group) => ast.children(group).to_vec(),
-        None => vec![child],
+
+    let source = match owner {
+        Some(group) => InPlaceSource::Children(group),
+        None => InPlaceSource::Single(child),
     };
-    match plan_list(ast, &nodes, mode, cx, lead.is_some()) {
+    let nodes = source.as_slice(ast);
+    // Single-child explicit/implicit slot groups (outside EnvBody) are
+    // unwrapped by `Plan::Rebuild`, so disallow the in-place fast path there.
+    let allow_canonical_prefix_fast_path =
+        owner.is_none() || matches!(slot, Slot::EnvBody) || nodes.len() != 1;
+    let plan = plan_list(
+        ast,
+        nodes,
+        base,
+        mode,
+        cx,
+        lead.is_some(),
+        allow_canonical_prefix_fast_path,
+        pass,
+    );
+
+    match plan {
         Plan::InPlace { fallback } => {
-            visit_in_place(ast, &nodes, edges.start(base), mode, cx, fallback, pass);
+            let start = edges.start(base);
+            visit_in_place_nodes(ast, source, start, mode, cx, fallback, pass);
             if fallback && let Some(font) = lead {
                 materialize_lead_font(ast, child, font, pass);
             }
         }
         Plan::Rebuild => {
+            let nodes = match owner {
+                Some(group) => ast.children(group).to_vec(),
+                None => vec![child],
+            };
             let (current, detached) = match owner {
                 Some(group) => (group, ast.detach_children_range(group, 0..nodes.len())),
                 None => {
@@ -1088,15 +1153,32 @@ fn process_container(
     cx: ListCx,
     pass: &mut Pass<'_>,
 ) {
-    let children = ast.children(container).to_vec();
-    if children.is_empty() {
+    if ast.children(container).is_empty() {
         return;
     }
-    match plan_list(ast, &children, mode, cx, false) {
+    match plan_list(
+        ast,
+        ast.children(container),
+        base,
+        mode,
+        cx,
+        false,
+        true,
+        pass,
+    ) {
         Plan::InPlace { fallback } => {
-            visit_in_place(ast, &children, base, mode, cx, fallback, pass)
+            visit_in_place_nodes(
+                ast,
+                InPlaceSource::Children(container),
+                base,
+                mode,
+                cx,
+                fallback,
+                pass,
+            );
         }
         Plan::Rebuild => {
+            let children = ast.children(container).to_vec();
             let detached = ast.detach_children_range(container, 0..children.len());
             let rebuilt = rebuild_list(ast, detached, base, mode, cx, ListEdges::default(), pass);
             if rebuilt != children {
@@ -1117,17 +1199,192 @@ enum Plan {
     Rebuild,
 }
 
-fn plan_list(ast: &Ast, nodes: &[NodeId], mode: ContentMode, cx: ListCx, lead: bool) -> Plan {
-    if crosses_uncertain_boundary(ast, nodes, mode, cx, lead) {
-        Plan::InPlace { fallback: true }
-    } else if lead
-        || nodes
-            .iter()
-            .any(|&node| is_direct_attribute_node(ast, node, mode))
-    {
-        Plan::Rebuild
+#[derive(Clone, Copy)]
+enum InPlaceSource {
+    Children(NodeId),
+    Single(NodeId),
+}
+
+impl InPlaceSource {
+    fn as_slice<'a>(&'a self, ast: &'a Ast) -> &'a [NodeId] {
+        match self {
+            Self::Children(container) => ast.children(*container),
+            Self::Single(node) => std::slice::from_ref(node),
+        }
+    }
+}
+
+fn visit_in_place_nodes(
+    ast: &mut Ast,
+    source: InPlaceSource,
+    start: AttributeState,
+    mode: ContentMode,
+    cx: ListCx,
+    fallback: bool,
+    pass: &mut Pass<'_>,
+) {
+    let buf_base = pass.nodes_buf.len();
+    if !fallback && !pass.has_declaratives && base_is_clear_for_mode(start, mode) {
+        for &c in source.as_slice(ast) {
+            if pass.has_relevant_descendant(c) {
+                pass.nodes_buf.push(c);
+            }
+        }
+        let end = pass.nodes_buf.len();
+        for i in buf_base..end {
+            let n = pass.nodes_buf[i];
+            visit_node(ast, n, start, mode, cx, pass);
+        }
     } else {
-        Plan::InPlace { fallback: false }
+        pass.nodes_buf.extend_from_slice(source.as_slice(ast));
+        visit_in_place_buf(ast, buf_base, start, mode, cx, fallback, pass);
+    }
+    pass.nodes_buf.truncate(buf_base);
+}
+
+fn base_is_clear_for_mode(base: AttributeState, mode: ContentMode) -> bool {
+    AttributeState::axis_order(mode)
+        .iter()
+        .all(|&attr| base.get(attr).is_none())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_list(
+    ast: &Ast,
+    nodes: &[NodeId],
+    base: AttributeState,
+    mode: ContentMode,
+    cx: ListCx,
+    lead: bool,
+    allow_canonical_prefix_fast_path: bool,
+    pass: &Pass<'_>,
+) -> Plan {
+    if (lead || pass.has_declaratives) && crosses_uncertain_boundary(ast, nodes, mode, cx, lead) {
+        return Plan::InPlace { fallback: true };
+    }
+    if lead {
+        return Plan::Rebuild;
+    }
+    let mut has_direct = false;
+    for &node in nodes {
+        if pass.is_relevant(node) && is_direct_attribute_node(ast, node, mode) {
+            has_direct = true;
+            break;
+        }
+    }
+    if !has_direct {
+        return Plan::InPlace { fallback: false };
+    }
+    if allow_canonical_prefix_fast_path
+        && !pass.recorder.is_collecting()
+        && base_is_clear_for_mode(base, mode)
+        && list_is_already_canonical_prefixes(ast, nodes, mode, cx, pass)
+    {
+        return Plan::InPlace { fallback: false };
+    }
+    Plan::Rebuild
+}
+
+/// Returns `true` when every direct attribute node in `nodes` is an isolated,
+/// already-canonical same-mode prefix wrapper whose rebuild would produce an
+/// isomorphic subtree.
+fn list_is_already_canonical_prefixes(
+    ast: &Ast,
+    nodes: &[NodeId],
+    mode: ContentMode,
+    cx: ListCx,
+    pass: &Pass<'_>,
+) -> bool {
+    let mut prev_was_prefix = false;
+    let mut after_unknown = false;
+    for &node in nodes {
+        if !pass.is_relevant(node) || !is_direct_attribute_node(ast, node, mode) {
+            if !is_empty_brace_group(ast, node) && !is_plain_whitespace_node(ast, node) {
+                prev_was_prefix = false;
+            }
+            after_unknown = next_after_unknown(ast, node, after_unknown);
+            continue;
+        }
+        if prev_was_prefix || after_unknown {
+            return false;
+        }
+        if !is_already_canonical_prefix(ast, node, mode, cx, pass) {
+            return false;
+        }
+        prev_was_prefix = true;
+        after_unknown = false;
+    }
+    true
+}
+
+fn is_already_canonical_prefix(
+    ast: &Ast,
+    node: NodeId,
+    mode: ContentMode,
+    cx: ListCx,
+    pass: &Pass<'_>,
+) -> bool {
+    let Node::Command {
+        name,
+        args,
+        known: true,
+    } = ast.node(node)
+    else {
+        return false;
+    };
+    let [Some(arg)] = args.as_slice() else {
+        return false;
+    };
+    if arg.no_leading_space {
+        return false;
+    }
+    let body = match (&arg.kind, &arg.value, mode) {
+        (crate::ast::ArgumentKind::Mandatory, ArgumentValue::MathContent(b), ContentMode::Math)
+        | (crate::ast::ArgumentKind::Mandatory, ArgumentValue::TextContent(b), ContentMode::Text) => {
+            *b
+        }
+        _ => return false,
+    };
+    let Some(entry) = lookup_prefix_at(ast, node, mode) else {
+        return false;
+    };
+    let Some(target) = lookup_target(entry.set.attr, entry.set.value, mode) else {
+        return false;
+    };
+    if target.prefix.is_none_or(|c| c.name != name.as_str()) {
+        return false;
+    }
+    if pass.has_relevant_descendant(node) {
+        return false;
+    }
+    if is_empty_body(ast, body) || is_plain_whitespace_node(ast, body) {
+        return false;
+    }
+    let bit = axis_bit(entry.set.attr);
+    match ast.node(body) {
+        Node::Group {
+            kind: GroupKind::Explicit,
+            ..
+        } => false,
+        Node::Group {
+            kind: GroupKind::Implicit,
+            mode: body_mode,
+            children,
+        } => {
+            *body_mode == mode
+                && children.len() > 1
+                && !is_frozen_unit(ast, body, children, mode, cx.bars)
+                && children
+                    .iter()
+                    .all(|&c| !is_empty_brace_group(ast, c) && !is_plain_whitespace_node(ast, c))
+                && children
+                    .iter()
+                    .any(|&c| (covered_axes(ast, c, mode) & bit) == 0)
+        }
+        _ => {
+            !is_frozen_unit(ast, body, std::slice::from_ref(&body), mode, cx.bars)
+                && (covered_axes(ast, body, mode) & bit) == 0
+        }
     }
 }
 
@@ -1143,10 +1400,16 @@ fn crosses_uncertain_boundary(
     if mode != ContentMode::Math {
         return false;
     }
-    let classes = classify_list(ast, nodes, mode, cx);
+    let mut row_start = cx.row_start;
     let mut open = lead;
     let mut crossed = false;
-    for (&node, class) in nodes.iter().zip(classes) {
+    for &node in nodes {
+        let (class, starts_row) = classify_node(ast, node, cx.kind, cx.bars, row_start);
+        if class.is_some() {
+            row_start = starts_row;
+        } else if !is_plain_whitespace_node(ast, node) {
+            row_start = false;
+        }
         match class {
             Some(Boundary::Hard) => {
                 open = false;
@@ -1161,29 +1424,36 @@ fn crosses_uncertain_boundary(
     false
 }
 
-/// Normalize inside each child of a list that keeps its own children.
-///
-/// In a fallback list the declaratives stay where they are. Children after
-/// the first uncertain boundary get an unknown baseline, since whether the
-/// earlier declaratives still apply there is unknown.
-fn visit_in_place(
+/// Normalize inside each child of a list stored in `pass.nodes_buf[buf_base..]`
+/// that keeps its own children, without allocating per-list boundary vectors.
+fn visit_in_place_buf(
     ast: &mut Ast,
-    nodes: &[NodeId],
+    buf_base: usize,
     start: AttributeState,
     mode: ContentMode,
     cx: ListCx,
     fallback: bool,
     pass: &mut Pass<'_>,
 ) {
-    let classes = classify_list(ast, nodes, mode, cx);
+    let end = pass.nodes_buf.len();
     let mut state = start;
+    let mut row_start = cx.row_start;
     let mut isolated = false;
     let mut after_unknown = false;
-    for (&node, class) in nodes.iter().zip(classes) {
-        match class {
-            Some(Boundary::Hard) => state = start,
-            Some(Boundary::Uncertain) => isolated |= fallback,
-            None => {}
+    for i in buf_base..end {
+        let node = pass.nodes_buf[i];
+        if mode == ContentMode::Math {
+            let (class, starts_row) = classify_node(ast, node, cx.kind, cx.bars, row_start);
+            if class.is_some() {
+                row_start = starts_row;
+            } else if !is_plain_whitespace_node(ast, node) {
+                row_start = false;
+            }
+            match class {
+                Some(Boundary::Hard) => state = start,
+                Some(Boundary::Uncertain) => isolated |= fallback,
+                None => {}
+            }
         }
         if let Some(entry) = lookup_declarative_at(ast, node, mode) {
             state.set(entry.set);
@@ -1193,6 +1463,9 @@ fn visit_in_place(
             child_state = child_state.with_mode_reset(mode);
         }
         after_unknown = next_after_unknown(ast, node, after_unknown);
+        if !pass.has_relevant_descendant(node) {
+            continue;
+        }
         visit_node(ast, node, child_state, mode, cx, pass);
     }
 }
@@ -2376,16 +2649,8 @@ fn is_brace_group(ast: &Ast, node: NodeId) -> bool {
     )
 }
 
-fn is_unknown_command_node(ast: &Ast, node: NodeId) -> bool {
-    match ast.node(node) {
-        Node::Command { known: false, .. } => true,
-        Node::Scripted { base, .. } => is_unknown_command_node(ast, *base),
-        _ => false,
-    }
-}
-
 fn next_after_unknown(ast: &Ast, node: NodeId, after_unknown: bool) -> bool {
-    is_unknown_command_node(ast, node)
+    is_unknown_command(ast, node)
         || (after_unknown && (is_brace_group(ast, node) || is_plain_whitespace_node(ast, node)))
 }
 
@@ -2452,17 +2717,17 @@ fn push_split_text_boundary_whitespace(
         return;
     }
 
-    let leading = has_leading.then(|| text[..leading_len].to_string());
-    let middle = text[leading_len..trailing_start].to_string();
-    let trailing = has_trailing.then(|| text[trailing_start..].to_string());
+    let leading = has_leading.then(|| crate::ast::AstStr::from(&text[..leading_len]));
+    let middle = crate::ast::AstStr::from(&text[leading_len..trailing_start]);
+    let trailing = has_trailing.then(|| crate::ast::AstStr::from(&text[trailing_start..]));
 
     pass.mark_changed();
     if let Some(leading) = leading {
-        out.push(ast.new_node(Node::Text(leading.into())));
+        out.push(ast.new_node(Node::Text(leading)));
     }
-    out.push(ast.new_node(Node::Text(middle.into())));
+    out.push(ast.new_node(Node::Text(middle)));
     if let Some(trailing) = trailing {
-        out.push(ast.new_node(Node::Text(trailing.into())));
+        out.push(ast.new_node(Node::Text(trailing)));
     }
     ast.remove_detached(node);
 }
@@ -2503,8 +2768,8 @@ impl<T: 'static> ModeIndexedEntry<T> {
 }
 
 struct LookupTables {
-    declaratives: FxHashMap<&'static str, ModeIndexedEntry<DeclarativeEntry>>,
-    prefixes: FxHashMap<&'static str, ModeIndexedEntry<PrefixEntry>>,
+    declaratives: BloomIndex<ModeIndexedEntry<DeclarativeEntry>>,
+    prefixes: BloomIndex<ModeIndexedEntry<PrefixEntry>>,
     targets: FxHashMap<AttributeSet, &'static generated::AttributeTargetEntry>,
 }
 
@@ -2537,8 +2802,8 @@ fn lookup_tables() -> &'static LookupTables {
         }
 
         LookupTables {
-            declaratives,
-            prefixes,
+            declaratives: BloomIndex::from_map(declaratives),
+            prefixes: BloomIndex::from_map(prefixes),
             targets,
         }
     })
@@ -2575,6 +2840,7 @@ pub(crate) fn prefix_names() -> impl Iterator<Item = &'static str> {
         .map(|entry| entry.name)
 }
 
+#[inline]
 fn lookup_declarative(mode: ContentMode, name: &str) -> Option<&'static DeclarativeEntry> {
     lookup_tables()
         .declaratives
@@ -2582,6 +2848,7 @@ fn lookup_declarative(mode: ContentMode, name: &str) -> Option<&'static Declarat
         .and_then(|slot| slot.get(mode))
 }
 
+#[inline]
 fn lookup_prefix_at(ast: &Ast, node_id: NodeId, mode: ContentMode) -> Option<&'static PrefixEntry> {
     let Node::Command { name, .. } = ast.node(node_id) else {
         return None;
@@ -2636,14 +2903,14 @@ fn lookup_target(attr: Attr, value: AttrValue, mode: ContentMode) -> Option<&'st
 
 fn new_declarative_node(ast: &mut Ast, command: CommandRef) -> NodeId {
     ast.new_node(Node::Declarative {
-        name: command.name.into(),
+        name: crate::ast::AstStr::from(command.name),
         args: Vec::new(),
     })
 }
 
 fn new_wrapper_node(ast: &mut Ast, command: CommandRef, body: NodeId, mode: ContentMode) -> NodeId {
     ast.new_node(Node::Command {
-        name: command.name.into(),
+        name: crate::ast::AstStr::from(command.name),
         args: vec![mandatory_content_slot(body, mode)],
         known: true,
     })
@@ -2681,6 +2948,8 @@ mod tests {
             );
             let root = full.root();
             let mut full_recorder = ReportRecorder::collecting();
+            let mut edges_buf = Vec::new();
+            let mut nodes_buf = Vec::new();
             visit_node(
                 &mut full,
                 root,
@@ -2689,9 +2958,11 @@ mod tests {
                 ListCx::ROOT,
                 &mut Pass {
                     relevant: None,
+                    has_declaratives: true,
                     parse_ctx: &parser,
                     recorder: &mut full_recorder,
-                    edges_buf: Vec::new(),
+                    edges_buf: &mut edges_buf,
+                    nodes_buf: &mut nodes_buf,
                     changed: false,
                     unsettled: false,
                 },

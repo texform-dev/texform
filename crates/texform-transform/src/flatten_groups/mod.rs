@@ -4,6 +4,7 @@ use serde::{Deserialize, Deserializer};
 
 use crate::argument_capture::{AfterEnd, environment_captures, sequence_boundary_hazard};
 use crate::ast::{ArgumentValue, Ast, ContentMode, GroupKind, Node, NodeId, ParentLink, Slot};
+use crate::helpers::is_unknown_command;
 use crate::parse::ParseContext;
 use crate::report::ReportRecorder;
 
@@ -294,32 +295,44 @@ pub fn run(
     guards: &FlattenGroupsGuards,
     recorder: &mut ReportRecorder,
 ) -> bool {
+    let mut children_buf = Vec::new();
+    run_with_scratch(ast, parse_ctx, guards, recorder, &mut children_buf)
+}
+
+pub(crate) fn run_with_scratch(
+    ast: &mut Ast,
+    parse_ctx: &ParseContext,
+    guards: &FlattenGroupsGuards,
+    recorder: &mut ReportRecorder,
+    children_buf: &mut Vec<NodeId>,
+) -> bool {
     // Only explicit and implicit brace groups can ever be unwrapped or record
-    // guard hits. Skip the full walk when the tree has none.
-    if !has_any_brace_group(ast, ast.root()) {
+    // guard hits. When not collecting guard-hit reports, skip the full DFS if
+    // no brace group occupies an unwrappable slot shape (e.g. a formula whose
+    // only brace groups are multi-child `\frac` / script / env-body containers).
+    let collecting = recorder.is_collecting();
+    if !ast.may_have_brace_group() || !has_any_candidate_brace_group(ast, collecting) {
         return false;
     }
 
-    let mut edges_buf = Vec::new();
+    children_buf.clear();
     let mut any_changed = false;
-    let collecting = recorder.is_collecting();
     loop {
         if !collecting {
-            let changed = visit(
+            let res = visit(
                 ast,
                 ast.root(),
                 false,
                 parse_ctx,
                 guards,
                 recorder,
-                &mut edges_buf,
-            )
-            .changed;
-            if !changed {
+                children_buf,
+            );
+            if !res.changed {
                 return any_changed;
             }
             any_changed = true;
-            if !has_any_brace_group(ast, ast.root()) {
+            if !res.has_remaining_brace_group {
                 return true;
             }
             continue;
@@ -329,50 +342,46 @@ pub fn run(
         // `guard_hits` only from the final stable pass so retained groups are
         // counted once and temporarily deferred groups are not counted at all.
         let mut round_recorder = ReportRecorder::collecting();
-        let changed = visit(
+        let res = visit(
             ast,
             ast.root(),
             false,
             parse_ctx,
             guards,
             &mut round_recorder,
-            &mut edges_buf,
-        )
-        .changed;
+            children_buf,
+        );
         let round_report = round_recorder.into_report().flatten_groups;
         recorder.flatten_groups(|report| {
             report.actions.add_from(&round_report.actions);
-            if !changed {
+            if !res.changed {
                 report.guard_hits.add_from(&round_report.guard_hits);
             }
         });
-        if !changed {
+        if !res.changed {
             return any_changed;
         }
         any_changed = true;
-        if !has_any_brace_group(ast, ast.root()) {
-            return true;
-        }
     }
 }
 
-fn has_any_brace_group(ast: &Ast, node: NodeId) -> bool {
-    if matches!(
-        ast.node(node),
-        Node::Group {
+fn has_any_candidate_brace_group(ast: &Ast, collecting: bool) -> bool {
+    ast.try_for_each_reachable_node(|id, node| {
+        if let Node::Group {
             kind: GroupKind::Explicit | GroupKind::Implicit,
+            children,
             ..
+        } = node
+            && (collecting
+                || ast
+                    .parent(id)
+                    .is_some_and(|link| slot_can_unwrap(link.slot, children.len())))
+        {
+            return std::ops::ControlFlow::Break(());
         }
-    ) {
-        return true;
-    }
-    let mut found = false;
-    ast.for_each_child(node, |child| {
-        if !found && has_any_brace_group(ast, child) {
-            found = true;
-        }
-    });
-    found
+        std::ops::ControlFlow::Continue(())
+    })
+    .is_break()
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -381,6 +390,7 @@ struct SubtreeFlags {
     has_declarative: bool,
     has_infix: bool,
     has_delimited: bool,
+    has_remaining_brace_group: bool,
 }
 
 impl SubtreeFlags {
@@ -390,6 +400,27 @@ impl SubtreeFlags {
         self.has_declarative |= other.has_declarative;
         self.has_infix |= other.has_infix;
         self.has_delimited |= other.has_delimited;
+        self.has_remaining_brace_group |= other.has_remaining_brace_group;
+    }
+}
+
+/// Handles pure leaf nodes and argument-free commands/declaratives without
+/// recursing. Returns `true` when `node` has no children to visit.
+#[inline(always)]
+fn visit_leaf(node: &Node, flags: &mut SubtreeFlags) -> bool {
+    match node {
+        Node::Char(_)
+        | Node::Prime { .. }
+        | Node::Text(_)
+        | Node::ActiveSpace
+        | Node::AlignmentTab
+        | Node::Error { .. } => true,
+        Node::Command { args, .. } if args.is_empty() => true,
+        Node::Declarative { args, .. } if args.is_empty() => {
+            flags.has_declarative = true;
+            true
+        }
+        _ => false,
     }
 }
 
@@ -400,95 +431,121 @@ fn visit(
     parse_ctx: &ParseContext,
     guards: &FlattenGroupsGuards,
     recorder: &mut ReportRecorder,
-    edges_buf: &mut Vec<(NodeId, Slot)>,
+    children_buf: &mut Vec<NodeId>,
 ) -> SubtreeFlags {
     let mut flags = SubtreeFlags::default();
-    let is_brace_group = match ast.node(node) {
+    let cur = ast.node(node);
+    let mut is_brace_group = false;
+    let mut env_body = None;
+    match cur {
         Node::Group {
             kind: GroupKind::Explicit | GroupKind::Implicit,
             ..
-        } => true,
+        } => is_brace_group = true,
         Node::Group {
-            kind: GroupKind::Delimited { .. },
+            kind: GroupKind::Delimited(_),
             ..
-        } => {
-            flags.has_delimited = true;
-            false
-        }
-        Node::Declarative { .. } => {
-            flags.has_declarative = true;
-            false
-        }
-        Node::Infix { .. } => {
-            flags.has_infix = true;
-            false
-        }
-        _ => false,
-    };
-
-    // Snapshot edges into the shared stack buffer because flattening a child
-    // group can splice `node`'s child list in place.
-    let base = edges_buf.len();
-    ast.push_edges(node, edges_buf);
-    let end = edges_buf.len();
-    for i in base..end {
-        let (child, slot) = edges_buf[i];
-        if ast.contains(child) {
-            let child_in_env_body = in_env_body || matches!(slot, Slot::EnvBody);
-            flags.merge(visit(
-                ast,
-                child,
-                child_in_env_body,
-                parse_ctx,
-                guards,
-                recorder,
-                edges_buf,
-            ));
-        }
+        } => flags.has_delimited = true,
+        Node::Declarative { .. } => flags.has_declarative = true,
+        Node::Infix { .. } => flags.has_infix = true,
+        Node::Environment { body, .. } => env_body = Some(*body),
+        _ => {}
     }
-    edges_buf.truncate(base);
 
-    if is_brace_group && ast.contains(node) {
-        flags.changed |= try_unwrap(ast, node, flags, in_env_body, parse_ctx, guards, recorder);
+    let base = children_buf.len();
+    Ast::for_each_node_edge(cur, |child, _slot| {
+        if !visit_leaf(ast.node(child), &mut flags) {
+            children_buf.push(child);
+        }
+    });
+    let end = children_buf.len();
+    for i in base..end {
+        let child = children_buf[i];
+        flags.merge(visit(
+            ast,
+            child,
+            in_env_body || env_body == Some(child),
+            parse_ctx,
+            guards,
+            recorder,
+            children_buf,
+        ));
+    }
+    children_buf.truncate(base);
+
+    if is_brace_group {
+        match try_unwrap(
+            ast,
+            node,
+            &mut flags,
+            in_env_body,
+            parse_ctx,
+            guards,
+            recorder,
+        ) {
+            UnwrapOutcome::Unwrapped => flags.changed = true,
+            UnwrapOutcome::RetainedRetryable => flags.has_remaining_brace_group = true,
+            UnwrapOutcome::RetainedPermanent => {}
+        }
     }
 
     flags
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnwrapOutcome {
+    /// The brace group was removed or unwrapped in place.
+    Unwrapped,
+    /// The brace group was preserved by a guard that could clear if sibling
+    /// groups flatten later in the same pass.
+    RetainedRetryable,
+    /// The brace group cannot unwrap in its current slot shape (e.g. a
+    /// multi-child or empty group occupying an `Argument` / `Script*` /
+    /// `Infix*` / `EnvBody` slot) unless its own children change.
+    RetainedPermanent,
+}
+
 fn try_unwrap(
     ast: &mut Ast,
     node: NodeId,
-    flags: SubtreeFlags,
+    flags: &mut SubtreeFlags,
     in_env_body: bool,
     parse_ctx: &ParseContext,
     guards: &FlattenGroupsGuards,
     recorder: &mut ReportRecorder,
-) -> bool {
+) -> UnwrapOutcome {
     let (mode, child_count) = match ast.node(node) {
         Node::Group {
             kind: GroupKind::Explicit | GroupKind::Implicit,
             mode,
             children,
         } => (*mode, children.len()),
-        _ => return false,
+        _ => return UnwrapOutcome::RetainedPermanent,
     };
     let Some(link) = ast.parent(node) else {
-        return false;
+        return UnwrapOutcome::RetainedPermanent;
     };
+    // When report guard-hit counts are not requested, an incompatible slot
+    // shape (e.g. multi-child `\frac{a+b}{c}`) can never unwrap regardless of
+    // siblings; exit immediately without checking sibling/capture guards.
+    let can_unwrap_slot = slot_can_unwrap(link.slot, child_count);
+    if !can_unwrap_slot && !recorder.is_collecting() {
+        return UnwrapOutcome::RetainedPermanent;
+    }
     if is_possible_unknown_argument(ast, link) {
         recorder.flatten_groups(|report| report.guard_hits.unknown_command_arguments += 1);
-        return false;
+        return UnwrapOutcome::RetainedRetryable;
     }
     if is_possible_argument_capture(ast, parse_ctx, node, link) {
         recorder.flatten_groups(|report| report.guard_hits.argument_capture += 1);
-        return false;
+        return UnwrapOutcome::RetainedRetryable;
     }
     // The argument already owns its scope and cell boundary. Its direct
     // singleton container needs no additional preservation guard.
     let argument_slot = matches!(link.slot, Slot::Argument(_));
     if !argument_slot && guards.declarative_scope && flags.has_declarative {
         recorder.flatten_groups(|report| report.guard_hits.declarative_scope += 1);
-        return false;
+        return UnwrapOutcome::RetainedRetryable;
     }
     if !argument_slot
         && guards.env_body
@@ -496,18 +553,18 @@ fn try_unwrap(
         && !is_lone_prime_superscript_group(ast, node, link)
     {
         recorder.flatten_groups(|report| report.guard_hits.env_body += 1);
-        return false;
+        return UnwrapOutcome::RetainedRetryable;
     }
-    if !slot_can_unwrap(link.slot, child_count) {
-        return false;
+    if !can_unwrap_slot {
+        return UnwrapOutcome::RetainedPermanent;
     }
     if matches!(link.slot, Slot::GroupChild(_)) && guards.infix_scope && flags.has_infix {
         recorder.flatten_groups(|report| report.guard_hits.infix_scope += 1);
-        return false;
+        return UnwrapOutcome::RetainedRetryable;
     }
     if matches!(link.slot, Slot::GroupChild(_)) && guards.delimited_pair && flags.has_delimited {
         recorder.flatten_groups(|report| report.guard_hits.delimited_pair += 1);
-        return false;
+        return UnwrapOutcome::RetainedRetryable;
     }
     if let Slot::GroupChild(index) = link.slot
         && guards.command_contact
@@ -526,7 +583,7 @@ fn try_unwrap(
                     report.guard_hits.command_contact_via_scripted_base += 1;
                 }
             });
-            return false;
+            return UnwrapOutcome::RetainedRetryable;
         }
     }
     let children = ast.children(node);
@@ -540,19 +597,19 @@ fn try_unwrap(
     if matches!(link.slot, Slot::GroupChild(_)) {
         if guards.empty_group && child_count == 0 {
             recorder.flatten_groups(|report| report.guard_hits.empty_group += 1);
-            return false;
+            return UnwrapOutcome::RetainedRetryable;
         }
         if guards.lone_atom_spacing_char && child_count == 1 && first_is_atom {
             recorder.flatten_groups(|report| report.guard_hits.lone_atom_spacing_char += 1);
-            return false;
+            return UnwrapOutcome::RetainedRetryable;
         }
         if guards.leading_atom_spacing_char && child_count > 1 && first_is_atom {
             recorder.flatten_groups(|report| report.guard_hits.leading_atom_spacing_char += 1);
-            return false;
+            return UnwrapOutcome::RetainedRetryable;
         }
         if guards.trailing_atom_spacing_char && child_count > 1 && last_is_atom {
             recorder.flatten_groups(|report| report.guard_hits.trailing_atom_spacing_char += 1);
-            return false;
+            return UnwrapOutcome::RetainedRetryable;
         }
     }
     if matches!(link.slot, Slot::ScriptBase)
@@ -561,14 +618,14 @@ fn try_unwrap(
         && first_is_atom
     {
         recorder.flatten_groups(|report| report.guard_hits.lone_atom_spacing_char += 1);
-        return false;
+        return UnwrapOutcome::RetainedRetryable;
     }
 
     let Some(parent_mode) = context_mode(ast, link) else {
-        return false;
+        return UnwrapOutcome::RetainedRetryable;
     };
     if mode != parent_mode {
-        return false;
+        return UnwrapOutcome::RetainedPermanent;
     }
 
     if matches!(link.slot, Slot::ScriptBase)
@@ -576,7 +633,7 @@ fn try_unwrap(
         && !is_atomic_base(ast, ast.children(node)[0])
     {
         recorder.flatten_groups(|report| report.guard_hits.script_base += 1);
-        return false;
+        return UnwrapOutcome::RetainedRetryable;
     }
 
     match link.slot {
@@ -591,11 +648,15 @@ fn try_unwrap(
             redirect_single_child_slot(ast, node, recorder);
             // Its slot changed: guards that preserved the nested group as a
             // sequence child must now be checked in the promoted slot.
-            try_unwrap(ast, child, flags, in_env_body, parse_ctx, guards, recorder);
+            if try_unwrap(ast, child, flags, in_env_body, parse_ctx, guards, recorder)
+                == UnwrapOutcome::RetainedRetryable
+            {
+                flags.has_remaining_brace_group = true;
+            }
         }
-        Slot::EnvBody => return false,
+        Slot::EnvBody => return UnwrapOutcome::RetainedPermanent,
     }
-    true
+    UnwrapOutcome::Unwrapped
 }
 
 fn is_possible_unknown_argument(ast: &Ast, link: ParentLink) -> bool {
@@ -663,6 +724,9 @@ fn is_possible_argument_capture(
     let Some(mode) = context_mode(ast, sequence_link) else {
         return false;
     };
+    if !ast.may_have_omitted_arg_slot() && (mode == ContentMode::Math || !ast.may_have_text()) {
+        return false;
+    }
     let siblings = ast.children(parent);
     let (before, after) = (&siblings[..index], &siblings[index + 1..]);
     let children = ast.children(node);
@@ -685,42 +749,39 @@ fn is_possible_argument_capture(
         // The spliced content is followed by the scripts it carried, which
         // the iterators below do not see.
         return !children.is_empty()
-            && (sequence_boundary_hazard(
-                ast,
-                catalog,
-                mode,
-                before.iter().rev(),
-                children.iter(),
-                AfterEnd::Open,
-            ) || env_captures(&mut children.iter(), AfterEnd::Open));
+            && ((!before.is_empty()
+                && sequence_boundary_hazard(
+                    ast,
+                    catalog,
+                    mode,
+                    before.iter().rev(),
+                    children.iter(),
+                    AfterEnd::Open,
+                ))
+                || env_captures(&mut children.iter(), AfterEnd::Open));
     }
     // Both adjacencies see every node up to the end of `parent`, which the
     // splice does not change.
     let end = AfterEnd::Sequence(parent);
-    sequence_boundary_hazard(
-        ast,
-        catalog,
-        mode,
-        before.iter().rev(),
-        children.iter().chain(after),
-        end,
-    ) || env_captures(&mut children.iter().chain(after), end)
-        || sequence_boundary_hazard(
+    (!before.is_empty()
+        && sequence_boundary_hazard(
             ast,
             catalog,
             mode,
-            children.iter().rev().chain(before.iter().rev()),
-            after.iter(),
+            before.iter().rev(),
+            children.iter().chain(after),
             end,
-        )
-}
-
-fn is_unknown_command(ast: &Ast, node: NodeId) -> bool {
-    match ast.node(node) {
-        Node::Command { known: false, .. } => true,
-        Node::Scripted { base, .. } => is_unknown_command(ast, *base),
-        _ => false,
-    }
+        ))
+        || env_captures(&mut children.iter().chain(after), end)
+        || (!after.is_empty()
+            && sequence_boundary_hazard(
+                ast,
+                catalog,
+                mode,
+                children.iter().rev().chain(before.iter().rev()),
+                after.iter(),
+                end,
+            ))
 }
 
 fn is_lone_prime_superscript_group(ast: &Ast, node: NodeId, link: ParentLink) -> bool {
@@ -955,19 +1016,7 @@ fn unwrap_group_child(
     index: usize,
     recorder: &mut ReportRecorder,
 ) {
-    let child_count = ast.children(node).len();
-    let children = ast.detach_children_range(node, 0..child_count);
-    let mut parent_children = ast.children(parent).to_vec();
-    assert_eq!(
-        parent_children.get(index),
-        Some(&node),
-        "group child index must match parent link"
-    );
-
-    parent_children.splice(index..index + 1, children);
-    ast.replace_children(parent, parent_children);
-    ast.remove_detached(node);
-
+    let child_count = ast.splice_group_child(parent, index, node);
     match child_count {
         0 => recorder.flatten_groups(|report| report.actions.removed_empty += 1),
         1 => recorder.flatten_groups(|report| report.actions.replaced_single_child += 1),
@@ -976,11 +1025,6 @@ fn unwrap_group_child(
 }
 
 fn redirect_single_child_slot(ast: &mut Ast, node: NodeId, recorder: &mut ReportRecorder) {
-    let mut children = ast.detach_children_range(node, 0..1);
-    let child = children
-        .pop()
-        .expect("single-child slot unwrap requires one child");
-    ast.replace_content_child(node, child);
-    ast.remove_detached(node);
+    ast.unwrap_single_child_slot(node);
     recorder.flatten_groups(|report| report.actions.unwrapped_slot += 1);
 }

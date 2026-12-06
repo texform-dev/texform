@@ -1,11 +1,13 @@
 //! Fixed-point scheduler for the rewrite phase.
 
 use std::num::NonZeroUsize;
+use std::ops::ControlFlow;
 
 use rustc_hash::FxHashMap;
 
-use crate::ast::{Ast, NodeId, NodeKind};
-use crate::knowledge::{lookup_command_node_name, lookup_environment_node_name};
+use crate::ast::{Ast, NodeId};
+use crate::helpers::node_target_name;
+use crate::knowledge::lookup_command_node_name;
 use crate::parse::{ContentMode, ParseContext};
 use crate::report::ReportRecorder;
 use crate::rewrite::RewriteError;
@@ -13,17 +15,35 @@ use crate::rewrite::plan::Plan;
 use crate::rewrite::rule::{RuleEffect, RuleMeta, RuleTarget};
 use crate::rewrite::rule_context::RuleContext;
 
+pub(super) struct RewriteOutcome {
+    pub(super) changed: bool,
+    pub(super) no_triggers: bool,
+}
+
 pub(super) fn drive_fixed_point(
     ast: &mut Ast,
     parse_ctx: &ParseContext,
     plan: &Plan,
     max_iterations: NonZeroUsize,
     recorder: &mut ReportRecorder,
-) -> Result<bool, RewriteError> {
+    candidate_nodes: &mut Vec<NodeId>,
+    hit_marks: &mut Vec<u8>,
+) -> Result<RewriteOutcome, RewriteError> {
     let rules = plan.rules();
     if rules.is_empty() {
         recorder.record_rewrite_iterations(0);
-        return Ok(false);
+        return Ok(RewriteOutcome {
+            changed: false,
+            no_triggers: true,
+        });
+    }
+
+    if !ast.may_have_command_like() {
+        recorder.record_rewrite_iterations(1);
+        return Ok(RewriteOutcome {
+            changed: false,
+            no_triggers: true,
+        });
     }
 
     // Every `RuleTarget` matches only when the node's command/environment name
@@ -33,32 +53,69 @@ pub(super) fn drive_fixed_point(
     // node. Indices stay in ascending rule order, preserving the fixed-point
     // loop's "first matching rule in plan order wins" semantics.
     let rules_by_name = &plan.rules_by_name;
-    let mut candidate_nodes: Vec<NodeId> = Vec::new();
 
     for iteration in 0..max_iterations.get() {
-        let mut changed = false;
         candidate_nodes.clear();
-        ast.visit_preorder(ast.root(), |id| {
-            if node_target_name(ast, id).is_some_and(|name| rules_by_name.contains_key(name)) {
-                candidate_nodes.push(id);
-            }
-        });
 
-        if candidate_nodes.is_empty() {
-            recorder.record_rewrite_iterations(iteration + 1);
-            return Ok(iteration > 0);
+        // Pre-scan reachable nodes:
+        // - 0 matches: return immediately with `no_triggers = true`.
+        // - 1 match: preorder is trivially `[only_id]`, skipping tree traversal.
+        // - >1 matches: mark exact matching slots in `hit_marks` and run a
+        //   zero-lookup preorder walk that stops as soon as all hits are ordered.
+        let mut match_count = 0usize;
+        let mut first_match = None;
+        let _ = ast.try_for_each_reachable_node(|id, node| {
+            if node_target_name(node).is_some_and(|name| rules_by_name.contains(name)) {
+                match_count += 1;
+                if match_count == 1 {
+                    first_match = Some(id);
+                } else {
+                    if match_count == 2 {
+                        hit_marks.clear();
+                        hit_marks.resize(ast.slot_capacity(), 0);
+                        hit_marks[first_match.expect("first_match set").index()] = 1;
+                    }
+                    hit_marks[id.index()] = 1;
+                }
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        match match_count {
+            0 => {
+                recorder.record_rewrite_iterations(iteration + 1);
+                return Ok(RewriteOutcome {
+                    changed: iteration > 0,
+                    no_triggers: true,
+                });
+            }
+            1 => {
+                candidate_nodes.push(first_match.expect("first_match set when count == 1"));
+            }
+            total_hits => {
+                let _ = ast.try_visit_preorder(ast.root(), &mut |id| {
+                    if hit_marks[id.index()] != 0 {
+                        candidate_nodes.push(id);
+                        if candidate_nodes.len() == total_hits {
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    ControlFlow::Continue(())
+                });
+                debug_assert_eq!(candidate_nodes.len(), total_hits);
+            }
         }
 
+        let mut changed = false;
         {
             let mut cx = RuleContext::new(ast, parse_ctx.math_catalog(), parse_ctx.text_catalog());
-            for &node_id in &candidate_nodes {
+            for &node_id in candidate_nodes.iter() {
                 if !cx.ast.contains(node_id) {
                     continue;
                 }
 
                 // Re-check the target name because an earlier rule in this
                 // iteration may have replaced `node_id` in place.
-                let Some(name) = node_target_name(cx.ast, node_id) else {
+                let Some(name) = node_target_name(cx.ast.node(node_id)) else {
                     continue;
                 };
                 let Some(candidates) = rules_by_name.get(name) else {
@@ -85,7 +142,9 @@ pub(super) fn drive_fixed_point(
                             changed = true;
                             break;
                         }
-                        RuleEffect::Skipped => recorder.record_rule_skipped(rule.meta().key),
+                        RuleEffect::Skipped => {
+                            recorder.record_rule_skipped(rule.meta().key);
+                        }
                     }
                 }
             }
@@ -93,7 +152,10 @@ pub(super) fn drive_fixed_point(
 
         if !changed {
             recorder.record_rewrite_iterations(iteration + 1);
-            return Ok(iteration > 0);
+            return Ok(RewriteOutcome {
+                changed: iteration > 0,
+                no_triggers: false,
+            });
         }
     }
 
@@ -120,19 +182,6 @@ pub(super) fn index_rules_by_trigger_name(
         }
     }
     by_name
-}
-
-/// The command/environment name a rule trigger would match on, or `None` for
-/// nodes no rule can target. Borrows from the node to avoid an allocation in
-/// the scheduler's hot loop.
-fn node_target_name(ast: &Ast, node_id: NodeId) -> Option<&str> {
-    match ast.kind(node_id) {
-        NodeKind::Command | NodeKind::Infix | NodeKind::Declarative => {
-            lookup_command_node_name(ast.node(node_id))
-        }
-        NodeKind::Environment => lookup_environment_node_name(ast.node(node_id)),
-        _ => None,
-    }
 }
 
 fn rule_matches(meta: &RuleMeta, node_id: NodeId, cx: &RuleContext<'_>) -> bool {

@@ -2,9 +2,8 @@
 
 use std::collections::VecDeque;
 
-use rustc_hash::FxHashMap;
-
 use crate::config::BuildConfig;
+use crate::helpers::BloomIndex;
 use crate::parse::{ContentMode, MutationSummary, ParseContext};
 use crate::rewrite::registry;
 use crate::rewrite::rule::{
@@ -15,22 +14,37 @@ use crate::rewrite::rule::{
 pub struct Plan {
     rules: Vec<&'static dyn RewriteRule>,
     eliminated_forms: Vec<RuleTargetKey>,
-    pub(super) rules_by_name: FxHashMap<&'static str, Vec<usize>>,
-    pub(super) eliminated_by_name: FxHashMap<&'static str, Vec<RuleTargetKey>>,
+    pub(super) rules_by_name: BloomIndex<Vec<usize>>,
+    pub(super) eliminated_by_name: BloomIndex<Vec<RuleTargetKey>>,
+    /// `true` iff every eliminated form name is also a trigger name in
+    /// `rules_by_name`, allowing O(1) skip of final contract validation when
+    /// Rewrite proved no trigger exists in the AST.
+    eliminated_subset_of_triggers: bool,
 }
 
 impl Plan {
     pub fn build(config: &BuildConfig, parse_ctx: &ParseContext) -> Result<Self, PlanBuildError> {
         let enabled = filter_rules(registry::all_rules(), config, parse_ctx)?;
         let ordered = topological_sort(enabled.as_slice())?;
-        let eliminated_forms = derive_eliminated_forms(ordered.as_slice());
-        let eliminated_by_name = super::contract::index_eliminated_by_name(&eliminated_forms);
-        Ok(Self {
-            rules_by_name: super::scheduler::index_rules_by_trigger_name(&ordered),
-            rules: ordered,
+        Ok(Self::from_ordered_rules(ordered))
+    }
+
+    fn from_ordered_rules(rules: Vec<&'static dyn RewriteRule>) -> Self {
+        let eliminated_forms = derive_eliminated_forms(rules.as_slice());
+        let eliminated_by_name =
+            BloomIndex::from_map(super::contract::index_eliminated_by_name(&eliminated_forms));
+        let rules_by_name =
+            BloomIndex::from_map(super::scheduler::index_rules_by_trigger_name(&rules));
+        let eliminated_subset_of_triggers = eliminated_by_name
+            .keys()
+            .all(|name| rules_by_name.contains(name));
+        Self {
+            rules,
             eliminated_forms,
+            rules_by_name,
             eliminated_by_name,
-        })
+            eliminated_subset_of_triggers,
+        }
     }
 
     pub fn rules(&self) -> &[&'static dyn RewriteRule] {
@@ -41,20 +55,18 @@ impl Plan {
         self.eliminated_forms.as_slice()
     }
 
-    pub(crate) fn eliminated_by_name(&self) -> &FxHashMap<&'static str, Vec<RuleTargetKey>> {
+    pub(crate) fn eliminated_by_name(&self) -> &BloomIndex<Vec<RuleTargetKey>> {
         &self.eliminated_by_name
+    }
+
+    #[inline]
+    pub(crate) fn eliminated_subset_of_triggers(&self) -> bool {
+        self.eliminated_subset_of_triggers
     }
 
     #[cfg(test)]
     pub(crate) fn from_rules_for_tests(rules: Vec<&'static dyn RewriteRule>) -> Self {
-        let eliminated_forms = derive_eliminated_forms(rules.as_slice());
-        let eliminated_by_name = super::contract::index_eliminated_by_name(&eliminated_forms);
-        Self {
-            rules_by_name: super::scheduler::index_rules_by_trigger_name(&rules),
-            rules,
-            eliminated_forms,
-            eliminated_by_name,
-        }
+        Self::from_ordered_rules(rules)
     }
 }
 

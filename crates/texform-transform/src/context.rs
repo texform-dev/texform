@@ -37,8 +37,60 @@ impl TransformContext {
         parse_ctx: &ParseContext,
         config: &TransformConfig,
     ) -> Result<(), TransformError> {
+        self.run_with_scratch(
+            ast,
+            parse_ctx,
+            config,
+            &mut engine::TransformScratch::default(),
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn run_with_scratch(
+        &self,
+        ast: &mut Ast,
+        parse_ctx: &ParseContext,
+        config: &TransformConfig,
+        scratch: &mut engine::TransformScratch,
+    ) -> Result<(), TransformError> {
         let mut recorder = ReportRecorder::disabled();
-        engine::execute(self, ast, parse_ctx, config, None, &mut recorder).map(drop)
+        engine::execute_with_scratch(self, ast, parse_ctx, config, None, &mut recorder, scratch)
+            .map(drop)
+    }
+
+    #[doc(hidden)]
+    pub fn run_with_report_and_scratch(
+        &self,
+        ast: &mut Ast,
+        parse_ctx: &ParseContext,
+        config: &TransformConfig,
+        scratch: &mut engine::TransformScratch,
+    ) -> Result<TransformReport, TransformError> {
+        let mut recorder = ReportRecorder::collecting();
+        engine::execute_with_scratch(self, ast, parse_ctx, config, None, &mut recorder, scratch)?;
+        Ok(recorder.into_report())
+    }
+
+    #[doc(hidden)]
+    pub fn run_with_flatten_groups_guards_and_scratch(
+        &self,
+        ast: &mut Ast,
+        parse_ctx: &ParseContext,
+        config: &TransformConfig,
+        overlay: &crate::flatten_groups::FlattenGroupsGuardsOverlay,
+        scratch: &mut engine::TransformScratch,
+    ) -> Result<TransformReport, TransformError> {
+        let mut recorder = ReportRecorder::collecting();
+        engine::execute_with_scratch(
+            self,
+            ast,
+            parse_ctx,
+            config,
+            Some(overlay),
+            &mut recorder,
+            scratch,
+        )?;
+        Ok(recorder.into_report())
     }
 
     /// Run with `config` and return how many boundary hazards boundary
@@ -54,7 +106,16 @@ impl TransformContext {
         config: &TransformConfig,
     ) -> Result<usize, TransformError> {
         let mut recorder = ReportRecorder::disabled();
-        engine::execute(self, ast, parse_ctx, config, None, &mut recorder)
+        let mut scratch = engine::TransformScratch::default();
+        engine::execute_with_scratch(
+            self,
+            ast,
+            parse_ctx,
+            config,
+            None,
+            &mut recorder,
+            &mut scratch,
+        )
     }
 
     /// Execute the pipeline and return the diagnostic report for this call.
@@ -67,9 +128,12 @@ impl TransformContext {
         parse_ctx: &ParseContext,
         config: &TransformConfig,
     ) -> Result<TransformReport, TransformError> {
-        let mut recorder = ReportRecorder::collecting();
-        engine::execute(self, ast, parse_ctx, config, None, &mut recorder)?;
-        Ok(recorder.into_report())
+        self.run_with_report_and_scratch(
+            ast,
+            parse_ctx,
+            config,
+            &mut engine::TransformScratch::default(),
+        )
     }
 
     /// Run with a sparse FlattenGroups research overlay.
@@ -84,9 +148,13 @@ impl TransformContext {
         config: &TransformConfig,
         overlay: &crate::flatten_groups::FlattenGroupsGuardsOverlay,
     ) -> Result<TransformReport, TransformError> {
-        let mut recorder = ReportRecorder::collecting();
-        engine::execute(self, ast, parse_ctx, config, Some(overlay), &mut recorder)?;
-        Ok(recorder.into_report())
+        self.run_with_flatten_groups_guards_and_scratch(
+            ast,
+            parse_ctx,
+            config,
+            overlay,
+            &mut engine::TransformScratch::default(),
+        )
     }
 
     pub fn default_config(&self) -> &TransformConfig {

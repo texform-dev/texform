@@ -13,6 +13,7 @@ mod engine;
 pub mod error;
 pub mod finalize_ast;
 pub mod flatten_groups;
+mod helpers;
 pub mod lower_attributes;
 pub mod report;
 pub mod rewrite;
@@ -21,6 +22,8 @@ pub mod round_trip;
 
 pub use config::{BuildConfig, Profile, RewriteConfig, TransformConfig};
 pub use context::TransformContext;
+#[doc(hidden)]
+pub use engine::TransformScratch;
 pub use error::{TransformBuildError, TransformError};
 pub use finalize_ast::{FinalizeAstConfig, FinalizeAstReport};
 pub use flatten_groups::{
