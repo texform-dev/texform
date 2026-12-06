@@ -57,9 +57,8 @@ fn collapse_text_spacer_runs(ast: &mut Ast, parent: NodeId, spacer_names: &[&str
             run_tail = Some(child);
         } else {
             if run_tail.is_some_and(|tail| command_name_ends_in_letter(ast, tail))
-                && let Node::Text(text) = ast.node(child)
+                && let Some(text) = ast.text_mut(child)
                 && text.starts_with(' ')
-                && let Node::Text(text) = ast.node_opt_mut(child).expect("text node should exist")
             {
                 text.remove(0);
             }
@@ -103,7 +102,7 @@ fn consume_direct_text_argument_separator(ast: &mut Ast, node_id: NodeId) {
                 let Some(next) = ast.next_sibling(argument_owner) else {
                     return;
                 };
-                if let Some(Node::Text(text)) = ast.node_opt_mut(next)
+                if let Some(text) = ast.text_mut(next)
                     && text.starts_with(' ')
                 {
                     text.remove(0);

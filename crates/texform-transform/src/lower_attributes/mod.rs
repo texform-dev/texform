@@ -2146,9 +2146,7 @@ fn absorb_groups(
         pass.mark_changed();
         let len = ast.children(group).len();
         if len > 1 {
-            if let Some(Node::Group { kind, .. }) = ast.node_opt_mut(group) {
-                *kind = GroupKind::Implicit;
-            }
+            ast.set_brace_group_kind(group, GroupKind::Implicit);
             break;
         }
         children = ast.detach_children_range(group, 0..len);

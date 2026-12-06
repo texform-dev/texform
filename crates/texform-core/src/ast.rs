@@ -579,12 +579,37 @@ impl Ast {
         self.nodes.get(id)
     }
 
-    /// Non-panicking mutable node borrow; returns `None` if `id` is invalid.
+    /// Non-panicking mutable borrow of a [`Node::Text`] payload.
     ///
-    /// Direct mutation through this helper must not change a node's edges.
-    /// Structural changes must keep using the edge-aware AST methods.
-    pub fn node_opt_mut(&mut self, id: NodeId) -> Option<&mut Node> {
-        self.nodes.get_mut(id)
+    /// Returns `None` if `id` is invalid or does not refer to a [`Node::Text`].
+    #[inline]
+    pub fn text_mut(&mut self, id: NodeId) -> Option<&mut String> {
+        match self.nodes.get_mut(id)? {
+            Node::Text(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Switch an existing brace group between [`GroupKind::Explicit`] and
+    /// [`GroupKind::Implicit`] in place without changing edges.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `kind` is not `Explicit` or `Implicit`, if `id` is invalid, or
+    /// if `id` does not refer to an `Explicit` or `Implicit` [`Node::Group`].
+    #[inline]
+    pub fn set_brace_group_kind(&mut self, id: NodeId, kind: GroupKind) {
+        assert!(
+            matches!(kind, GroupKind::Explicit | GroupKind::Implicit),
+            "set_brace_group_kind requires GroupKind::Explicit or GroupKind::Implicit"
+        );
+        match self.node_mut(id) {
+            Node::Group {
+                kind: current @ (GroupKind::Explicit | GroupKind::Implicit),
+                ..
+            } => *current = kind,
+            _ => panic!("set_brace_group_kind expects an Explicit or Implicit Group node"),
+        }
     }
 
     /// Whether `id` is currently tracked as a detached root.
@@ -1093,16 +1118,55 @@ impl Ast {
     ///
     /// # Panics
     ///
-    /// Panics under the conditions of [`Ast::new_node`], or if the wrapper
-    /// cannot occupy `id`'s slot.
+    /// Panics under the conditions of [`Ast::new_node`], if `id` is invalid or
+    /// the main root, if the wrapper does not adopt `id` as a direct child, if
+    /// attaching the wrapper would introduce a cycle, or if the wrapper cannot
+    /// occupy `id`'s slot.
     pub fn wrap_node(&mut self, id: NodeId, wrap: impl FnOnce(NodeId) -> Node) -> NodeId {
+        assert!(id != self.root, "Cannot wrap root node");
+        assert!(self.contains(id), "Invalid NodeId");
         let link = self.parent(id);
+        if link.is_none() {
+            assert!(
+                self.is_detached_root(id),
+                "Can only wrap attached nodes or detached roots"
+            );
+        }
+
+        let wrapper_node = wrap(id);
+        if matches!(wrapper_node, Node::Root { .. }) {
+            panic!("Cannot create detached root node");
+        }
+        if let Some(ParentLink { slot, .. }) = link
+            && matches!(slot, Slot::EnvBody)
+        {
+            assert!(
+                matches!(wrapper_node, Node::Group { .. }),
+                "Environment body must be a Group node"
+            );
+        }
+
+        Self::assert_unique_direct_children(&wrapper_node);
+        let mut wraps_id = false;
+        Self::for_each_node_edge(&wrapper_node, |child, slot| {
+            if child == id {
+                wraps_id = true;
+                self.assert_slot_shape(slot, child);
+            } else {
+                self.assert_child_is_detached_root(child);
+                self.assert_slot_shape(slot, child);
+                if let Some(ParentLink { parent, .. }) = link {
+                    self.assert_no_cycle(child, parent);
+                }
+            }
+        });
+        assert!(wraps_id, "Wrapper node must adopt the wrapped node");
+
         if link.is_some() {
             self.release_child_as_detached_root(id);
         }
-        let wrapper = self.new_node(wrap(id));
+        let wrapper = self.new_node(wrapper_node);
         if let Some(ParentLink { parent, slot }) = link {
-            self.assert_slot_shape(slot, wrapper);
             *self.node_mut(parent).child_mut(slot) = wrapper;
             self.adopt_child(parent, wrapper, slot);
         }
@@ -1124,6 +1188,9 @@ impl Ast {
             "Replacement must be a direct child"
         );
         let link = self.parent(id);
+        if let Some(ParentLink { slot, .. }) = link {
+            self.assert_slot_shape(slot, child);
+        }
         self.parent.remove(id);
         self.detached_roots.remove(&id);
         let node = self.nodes.remove(id).expect("Invalid NodeId");
@@ -1134,7 +1201,6 @@ impl Ast {
             }
         }
         if let Some(ParentLink { parent, slot }) = link {
-            self.assert_slot_shape(slot, child);
             *self.node_mut(parent).child_mut(slot) = child;
             self.adopt_child(parent, child, slot);
         }
@@ -1177,7 +1243,8 @@ impl Ast {
     /// - a reused child is not a direct child of `id`
     /// - a newly introduced child is not a detached root
     /// - adopting a child would introduce a cycle
-    /// - an environment body is not a group
+    /// - an environment body is not a group (either an outgoing `EnvBody` child
+    ///   or `id`'s incoming `EnvBody` slot)
     pub fn replace_node(&mut self, id: NodeId, new_node: Node) -> Node {
         if id == self.root {
             panic!("Cannot replace root node");
@@ -1187,6 +1254,14 @@ impl Ast {
         }
         if matches!(new_node, Node::Root { .. }) {
             panic!("Cannot replace node with root variant");
+        }
+        if let Some(link) = self.parent(id)
+            && matches!(link.slot, Slot::EnvBody)
+        {
+            assert!(
+                matches!(new_node, Node::Group { .. }),
+                "Environment body must be a Group node"
+            );
         }
 
         Self::assert_unique_direct_children(&new_node);
@@ -1304,6 +1379,8 @@ impl Ast {
         replacement: NodeId,
         after: Vec<NodeId>,
     ) {
+        assert!(id != self.root, "Cannot replace root node");
+        assert!(self.contains(id), "Invalid NodeId");
         self.assert_detached_root_sequence(
             before
                 .iter()
@@ -1317,6 +1394,14 @@ impl Ast {
                 let parent = self
                     .parent_id(id)
                     .expect("group child should have a parent");
+                for node in before
+                    .iter()
+                    .copied()
+                    .chain(std::iter::once(replacement))
+                    .chain(after.iter().copied())
+                {
+                    self.assert_no_cycle(node, parent);
+                }
                 let before_len = before.len();
                 let replacement_node = self.take_detached_root_node(replacement);
 
@@ -2774,5 +2859,234 @@ mod tests {
             Some(&Node::Char('2'))
         );
         ast.assert_invariants();
+    }
+
+    #[test]
+    #[should_panic(expected = "Environment body must be a Group node")]
+    fn replace_node_rejects_non_group_for_env_body() {
+        let mut ast = Ast::new();
+        let body = ast.new_node(Node::Group {
+            children: Vec::new(),
+            kind: GroupKind::Implicit,
+            mode: ContentMode::Math,
+        });
+        let env = ast.new_node(Node::Environment {
+            name: "matrix".to_string(),
+            args: Vec::new(),
+            known: true,
+            body,
+        });
+        ast.append_child(ast.root(), env);
+
+        ast.replace_node(body, Node::Char('x'));
+    }
+
+    #[test]
+    fn replace_with_child_rejects_non_group_env_body_without_corrupting_ast() {
+        let mut ast = Ast::new();
+        let x = ast.new_node(Node::Char('x'));
+        let y = ast.new_node(Node::Char('y'));
+        let body = ast.new_node(Node::Group {
+            children: vec![x, y],
+            kind: GroupKind::Implicit,
+            mode: ContentMode::Math,
+        });
+        let env = ast.new_node(Node::Environment {
+            name: "matrix".to_string(),
+            args: Vec::new(),
+            known: true,
+            body,
+        });
+        ast.append_child(ast.root(), env);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ast.replace_with_child(body, x);
+        }));
+        let message =
+            panic_message(result.expect_err("EnvBody replacement with Char should panic"));
+        assert!(
+            message.contains("Environment body must be a Group node"),
+            "unexpected panic: {message}"
+        );
+        assert!(ast.contains(body));
+        assert!(ast.contains(y));
+        assert_eq!(ast.children(body), &[x, y]);
+        ast.assert_invariants();
+    }
+
+    #[test]
+    fn replace_with_math_sequence_rejects_ancestor_cycle_before_mutation() {
+        let mut ast = Ast::new();
+        let target = ast.new_node(Node::Char('x'));
+        let inner = ast.new_node(Node::Group {
+            children: vec![target],
+            kind: GroupKind::Implicit,
+            mode: ContentMode::Math,
+        });
+        let outer = ast.new_node(Node::Group {
+            children: vec![inner],
+            kind: GroupKind::Explicit,
+            mode: ContentMode::Math,
+        });
+        let replacement = ast.new_node(Node::Char('y'));
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ast.replace_with_math_sequence(target, vec![outer], replacement, Vec::new());
+        }));
+        let message = panic_message(result.expect_err("ancestor cycle should panic"));
+        assert!(
+            message.contains("Cannot create an ancestor cycle"),
+            "unexpected panic: {message}"
+        );
+        assert!(ast.contains(replacement));
+        assert!(ast.is_detached_root(replacement));
+        assert_eq!(ast.node(target), &Node::Char('x'));
+        ast.assert_invariants();
+    }
+
+    #[test]
+    fn wrap_node_validates_before_mutating_ast() {
+        // 1. Wrapper omits wrapped node.
+        {
+            let mut ast = Ast::new();
+            let x = ast.new_node(Node::Char('x'));
+            let other = ast.new_node(Node::Char('y'));
+            ast.append_child(ast.root(), x);
+
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ast.wrap_node(x, |_| Node::Group {
+                    children: vec![other],
+                    kind: GroupKind::Explicit,
+                    mode: ContentMode::Math,
+                });
+            }));
+            let message = panic_message(result.expect_err("wrapper omitting id should panic"));
+            assert!(
+                message.contains("Wrapper node must adopt the wrapped node"),
+                "unexpected panic: {message}"
+            );
+            assert_eq!(ast.children(ast.root()), &[x]);
+            assert!(ast.is_detached_root(other));
+            ast.assert_invariants();
+        }
+
+        // 2. Wrapper violates EnvBody slot shape.
+        {
+            let mut ast = Ast::new();
+            let body = ast.new_node(Node::Group {
+                children: Vec::new(),
+                kind: GroupKind::Implicit,
+                mode: ContentMode::Math,
+            });
+            let env = ast.new_node(Node::Environment {
+                name: "matrix".to_string(),
+                args: Vec::new(),
+                known: true,
+                body,
+            });
+            ast.append_child(ast.root(), env);
+
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ast.wrap_node(body, |id| Node::Scripted {
+                    base: id,
+                    subscript: None,
+                    superscript: None,
+                });
+            }));
+            let message =
+                panic_message(result.expect_err("non-Group EnvBody wrapper should panic"));
+            assert!(
+                message.contains("Environment body must be a Group node"),
+                "unexpected panic: {message}"
+            );
+            assert_eq!(
+                ast.parent(body),
+                Some(super::ParentLink {
+                    parent: env,
+                    slot: Slot::EnvBody,
+                })
+            );
+            ast.assert_invariants();
+        }
+
+        // 3. Wrapper adopts an ancestor detached root, which would introduce a cycle.
+        {
+            let mut ast = Ast::new();
+            let target = ast.new_node(Node::Char('x'));
+            let outer = ast.new_node(Node::Group {
+                children: vec![target],
+                kind: GroupKind::Explicit,
+                mode: ContentMode::Math,
+            });
+
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ast.wrap_node(target, |id| Node::Group {
+                    children: vec![id, outer],
+                    kind: GroupKind::Explicit,
+                    mode: ContentMode::Math,
+                });
+            }));
+            let message = panic_message(result.expect_err("cyclic wrapper should panic"));
+            assert!(
+                message.contains("Cannot create an ancestor cycle"),
+                "unexpected panic: {message}"
+            );
+            assert_eq!(ast.children(outer), &[target]);
+            ast.assert_invariants();
+        }
+    }
+
+    #[test]
+    fn text_mut_and_set_brace_group_kind_preserve_invariants() {
+        let mut ast = Ast::new();
+        let text = ast.new_node(Node::Text(" hello".to_string()));
+        let ch = ast.new_node(Node::Char('x'));
+        let group = ast.new_node(Node::Group {
+            children: vec![text, ch],
+            kind: GroupKind::Explicit,
+            mode: ContentMode::Text,
+        });
+        ast.append_child(ast.root(), group);
+
+        assert!(ast.text_mut(ch).is_none());
+        let payload = ast.text_mut(text).expect("Node::Text should be mutable");
+        *payload = "hello".to_string();
+        assert_eq!(ast.node(text), &Node::Text("hello".to_string()));
+
+        ast.set_brace_group_kind(group, GroupKind::Implicit);
+        assert!(matches!(
+            ast.node(group),
+            Node::Group {
+                kind: GroupKind::Implicit,
+                ..
+            }
+        ));
+        ast.assert_invariants();
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "set_brace_group_kind requires GroupKind::Explicit or GroupKind::Implicit"
+    )]
+    fn set_brace_group_kind_rejects_non_brace_kind() {
+        let mut ast = Ast::new();
+        let group = ast.new_node(Node::Group {
+            children: Vec::new(),
+            kind: GroupKind::Explicit,
+            mode: ContentMode::Math,
+        });
+        ast.set_brace_group_kind(group, GroupKind::InlineMath);
+    }
+
+    #[test]
+    #[should_panic(expected = "set_brace_group_kind expects an Explicit or Implicit Group node")]
+    fn set_brace_group_kind_rejects_inline_math_group() {
+        let mut ast = Ast::new();
+        let group = ast.new_node(Node::Group {
+            children: Vec::new(),
+            kind: GroupKind::InlineMath,
+            mode: ContentMode::Math,
+        });
+        ast.set_brace_group_kind(group, GroupKind::Implicit);
     }
 }

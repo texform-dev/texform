@@ -2352,7 +2352,11 @@ fn delimiter_token(delimiter: &Delimiter) -> Option<Token<'_>> {
                 Token::Char(c) => Token::Char(c),
             })
         }
-        Delimiter::Control(name) => Some(Token::ControlSeq(control_seq_token_name(name))),
+        Delimiter::Control(name) => Some(match control_seq_token_name(name) {
+            "sp" => Token::Superscript,
+            "sb" => Token::Subscript,
+            token_name => Token::ControlSeq(token_name),
+        }),
     }
 }
 
@@ -2713,6 +2717,10 @@ mod tests {
             Delimiter::Control("\r\n".to_string()),
             Delimiter::Control("foo1".to_string()),
             Delimiter::Control("α".to_string()),
+            Delimiter::Control("sp".to_string()),
+            Delimiter::Control("sb".to_string()),
+            Delimiter::Control("sp1".to_string()),
+            Delimiter::Control("spadesuit".to_string()),
         ];
         for delimiter in &cases {
             let text = match delimiter {

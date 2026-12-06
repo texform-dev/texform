@@ -354,14 +354,16 @@ impl<'a> RuleContext<'a> {
         expected: usize,
         subject: &str,
     ) -> Result<(), RuleError> {
-        self.ensure_shape(
-            args.len() == expected,
+        if args.len() == expected {
+            return Ok(());
+        }
+        Err(self.invalid_shape(
             rule,
             format!(
                 "{subject} should carry exactly {expected} explicit argument slots, got {}",
                 args.len()
             ),
-        )
+        ))
     }
 
     /// Shorthand for [`expect_arg_len`](Self::expect_arg_len) with `expected = 0`.

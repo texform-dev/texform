@@ -135,7 +135,7 @@ mod tests {
             unreachable!();
         };
         let child = children[0];
-        *ast.node_opt_mut(child).unwrap() = Node::Prime { count: 0 };
+        ast.replace_node(child, Node::Prime { count: 0 });
         let counts = check_document("fixture", &record, "strict", Some(&document));
         assert_eq!(counts.checked, 1);
         assert_eq!(counts.violations, 1);
