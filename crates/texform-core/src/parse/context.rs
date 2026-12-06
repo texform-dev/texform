@@ -584,6 +584,17 @@ impl KnowledgeBase {
         super::parse_with_context_mode(self, src, config, ContentMode::Math)
     }
 
+    /// Parse a LaTeX formula directly into `scratch.ast`, reusing its buffers.
+    #[doc(hidden)]
+    pub fn parse_ast_complete_with_scratch(
+        &self,
+        src: &str,
+        config: &ParseConfig,
+        scratch: &mut super::ParseScratch,
+    ) -> Result<(), super::result::ParseError> {
+        super::parse_ast_complete_with_scratch(self, src, config, ContentMode::Math, scratch)
+    }
+
     /// Parse a LaTeX formula directly into a `SyntaxNode` without allocating a `Document`.
     #[doc(hidden)]
     pub fn parse_syntax(

@@ -1,58 +1,67 @@
 //! Text-mode content loop, text atom coalescing, and text argument shorthand.
 
-use texform_interface::syntax_node::{ContentMode, SyntaxNode};
+use texform_interface::syntax_node::ContentMode;
 
+use crate::ast::{AstStr, Node, NodeId};
 use crate::lexer::Token;
 use crate::parse::cursor::token_as_literal_char;
 use crate::parse::diagnostics;
 use crate::parse::parser::{PResult, RecoveryHint, TokenParser};
-use crate::parse::tree::ParsedNode;
 
 impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
-    /// Parse a sequence of text-mode items until `}`, `\end`, or EOF.
+    /// Parse a sequence of text-mode items until `}`, `\end`, or EOF, appending
+    /// items into `self.items_buf` and returning its base index.
     ///
     /// Preserves trailing whitespace before `\end`, or before `}` / EOF when at
     /// least one item has already been parsed.
-    pub(super) fn parse_text_content(&mut self) -> PResult<Vec<ParsedNode>> {
+    pub(super) fn parse_text_content_into(&mut self) -> PResult<usize> {
         self.with_recursion(|p| {
-            let mut items = Vec::new();
+            let base = p.items_buf.len();
 
-            loop {
-                let leading_ws = p.cursor.peek() == Some(Token::Whitespaces);
-                let next_non_ws = p.cursor.peek_non_ws().map(|(_, tok, _)| tok);
-                let natural_end = matches!(next_non_ws, None | Some(Token::RBrace));
-                let at_stop = matches!(next_non_ws, Some(Token::ControlSeq("end")));
+            let res: PResult<()> = (|| {
+                loop {
+                    let leading_ws = p.cursor.peek() == Some(Token::Whitespaces);
+                    let next_non_ws = p.cursor.peek_non_ws().map(|(_, tok, _)| tok);
+                    let natural_end = matches!(next_non_ws, None | Some(Token::RBrace));
+                    let at_stop = matches!(next_non_ws, Some(Token::ControlSeq("end")));
 
-                if leading_ws && (at_stop || (natural_end && !items.is_empty())) {
-                    // Items such as `$x$`, `\^n`, or a single-token argument leave
-                    // a following space unconsumed; keep it as text content before
-                    // the enclosing group or environment closes.
+                    if leading_ws && (at_stop || (natural_end && p.items_buf.len() > base)) {
+                        // Items such as `$x$`, `\^n`, or a single-token argument leave
+                        // a following space unconsumed; keep it as text content before
+                        // the enclosing group or environment closes.
+                        let cp = p.checkpoint();
+                        let item = match p.parse_text_item() {
+                            Ok(item) => item,
+                            Err(abort) => p.recover_item(cp, abort.hint, ContentMode::Text)?,
+                        };
+                        p.items_buf.push(item);
+                        break;
+                    }
+                    if natural_end || at_stop {
+                        break;
+                    }
+
                     let cp = p.checkpoint();
                     let item = match p.parse_text_item() {
                         Ok(item) => item,
                         Err(abort) => p.recover_item(cp, abort.hint, ContentMode::Text)?,
                     };
-                    items.push(item);
-                    break;
+                    p.items_buf.push(item);
                 }
-                if natural_end || at_stop {
-                    break;
-                }
+                Ok(())
+            })();
 
-                let cp = p.checkpoint();
-                let item = match p.parse_text_item() {
-                    Ok(item) => item,
-                    Err(abort) => p.recover_item(cp, abort.hint, ContentMode::Text)?,
-                };
-                items.push(item);
+            if let Err(err) = res {
+                p.items_buf.truncate(base);
+                return Err(err);
             }
 
-            Ok(items)
+            Ok(base)
         })
     }
 
     /// Parse a single text-mode item.
-    pub(super) fn parse_text_item(&mut self) -> PResult<ParsedNode> {
+    pub(super) fn parse_text_item(&mut self) -> PResult<NodeId> {
         if let Some((_, span)) = self
             .cursor
             .eat_if(|tok| matches!(tok, Token::Superscript | Token::Subscript))
@@ -60,7 +69,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             return self.fail_err(diagnostics::text_script_error(span), RecoveryHint::Skip);
         }
         if let Some(span) = self.cursor.eat(Token::ActiveChar) {
-            return Ok(ParsedNode::leaf(SyntaxNode::ActiveSpace, span));
+            return Ok(self.alloc_leaf(Node::ActiveSpace, span));
         }
         match self.cursor.peek() {
             Some(
@@ -77,9 +86,9 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                 // Whitespace terminating an argument-free pure-alphabetic control
                 // word is lexical, not text content.
                 if matches!(
-                    &item.node,
-                    SyntaxNode::Command { name, args, .. } | SyntaxNode::Declarative { name, args }
-                        if args.is_empty() && name.chars().all(|c| c.is_ascii_alphabetic())
+                    self.ast.node(item),
+                    Node::Command { name, args, .. } | Node::Declarative { name, args }
+                        if args.is_empty() && name.bytes().all(|b| b.is_ascii_alphabetic())
                 ) {
                     self.cursor.skip_ws();
                 }
@@ -94,9 +103,9 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         }
     }
 
-    /// Coalesce adjacent text-like tokens into a single [`SyntaxNode::Text`],
+    /// Coalesce adjacent text-like tokens into a single [`Node::Text`],
     /// folding consecutive whitespace runs into a single ASCII space.
-    fn parse_text_chunk(&mut self) -> ParsedNode {
+    fn parse_text_chunk(&mut self) -> NodeId {
         let start_pos = self.cursor.pos();
         let mut buf = String::new();
         let mut last_was_space = false;
@@ -128,7 +137,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         }
 
         let span = self.cursor.span_of_range(start_pos..self.cursor.pos());
-        ParsedNode::leaf(SyntaxNode::Text(buf), span)
+        self.alloc_leaf(Node::Text(AstStr::from(buf)), span)
     }
 
     /// Parse an unbraced mandatory text-mode argument.
@@ -136,16 +145,16 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
     /// An undelimited TeX argument consumes a single token (e.g. `\mbox TeV`
     /// captures only `T`), so single character-like tokens are read one at a
     /// time instead of being coalesced into a running word.
-    pub(super) fn parse_text_argument_item(&mut self) -> PResult<ParsedNode> {
+    pub(super) fn parse_text_argument_item(&mut self) -> PResult<NodeId> {
         self.cursor.skip_ws();
         if let Some((ch, span)) = self.cursor.eat_map(token_as_literal_char) {
-            return Ok(ParsedNode::leaf(SyntaxNode::Text(ch.to_string()), span));
+            return Ok(self.alloc_leaf(Node::Text(AstStr::from(ch)), span));
         }
         if let Some((n, span)) = self.cursor.eat_map(|tok| match tok {
             Token::Prime(n) => Some(n),
             _ => None,
         }) {
-            return Ok(ParsedNode::leaf(SyntaxNode::Text("'".repeat(n)), span));
+            return Ok(self.alloc_leaf(Node::Text(AstStr::from("'".repeat(n))), span));
         }
         match self.cursor.peek() {
             Some(

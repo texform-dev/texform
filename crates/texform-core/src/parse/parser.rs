@@ -2,9 +2,11 @@
 //! checkpointing, and diagnostic emission primitives.
 
 use std::borrow::Cow;
+use std::num::NonZeroU32;
 
 use texform_interface::syntax_node::ContentMode;
 
+use crate::ast::{Ast, GroupKind, Node, NodeId, NodeMap};
 use crate::lexer::Token;
 use crate::parse::config::ParseConfig;
 use crate::parse::context::ParseContext;
@@ -119,6 +121,8 @@ pub(crate) fn is_math_hard_stop(token: Option<Token<'_>>, math_stop: MathStop) -
 pub(crate) struct Checkpoint {
     pub pos: usize,
     pub diag_len: usize,
+    pub ast_len: usize,
+    pub has_errors: bool,
     #[cfg(debug_assertions)]
     context_depth: usize,
     #[cfg(debug_assertions)]
@@ -134,6 +138,36 @@ struct ContextFrame {
     fixed_end: Option<usize>,
 }
 
+/// Reusable scratch buffers owned across repeated span-less parses.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct ParseScratch {
+    pub(crate) tokens: Vec<Token<'static>>,
+    pub(crate) spans: Vec<Span>,
+    pub(crate) items_buf: Vec<NodeId>,
+    /// Parsed AST populated by [`crate::parse::KnowledgeBase::parse_ast_complete_with_scratch`].
+    pub ast: Ast,
+}
+
+fn clear_capped<T>(buf: &mut Vec<T>) {
+    const MAX_RETAINED_ITEMS: usize = 4096;
+    buf.clear();
+    if buf.capacity() > MAX_RETAINED_ITEMS {
+        buf.shrink_to(MAX_RETAINED_ITEMS);
+    }
+}
+
+impl ParseScratch {
+    /// Release AST payloads and cap retained buffer capacities before returning
+    /// this scratch object to a thread-local pool.
+    pub fn clear_for_pool(&mut self) {
+        clear_capped(&mut self.tokens);
+        clear_capped(&mut self.spans);
+        clear_capped(&mut self.items_buf);
+        self.ast.clear_for_pool();
+    }
+}
+
 /// Stateful recursive descent parser over a SoA [`Cursor`].
 ///
 /// All semantic and diagnostic state lives in plain mutable fields (no `Cell`
@@ -143,6 +177,11 @@ pub(crate) struct TokenParser<'tok, 'src, 'ctx> {
     pub(crate) src: &'src str,
     pub(crate) ctx: &'ctx ParseContext,
     pub(crate) config: &'ctx ParseConfig,
+    // Direct AST construction state (zero intermediate SyntaxNode/SpanTree)
+    pub(crate) ast: Ast,
+    spans: Option<Vec<Option<(NonZeroU32, Span)>>>,
+    pub(crate) has_errors: bool,
+    pub(crate) items_buf: Vec<NodeId>,
     // Semantic state
     group_depth: usize,
     recursion_depth: usize,
@@ -165,11 +204,28 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         ctx: &'ctx ParseContext,
         config: &'ctx ParseConfig,
     ) -> Self {
+        Self::new_with_mode(cursor, src, ctx, config, ContentMode::Math, true)
+    }
+
+    #[inline]
+    fn init_with(
+        cursor: Cursor<'tok, 'src>,
+        src: &'src str,
+        ctx: &'ctx ParseContext,
+        config: &'ctx ParseConfig,
+        ast: Ast,
+        spans: Option<Vec<Option<(NonZeroU32, Span)>>>,
+        items_buf: Vec<NodeId>,
+    ) -> Self {
         Self {
             cursor,
             src,
             ctx,
             config,
+            ast,
+            spans,
+            has_errors: false,
+            items_buf,
             group_depth: 0,
             recursion_depth: 0,
             row_break_skips_spaces: false,
@@ -179,6 +235,248 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             env_stack: Vec::new(),
             env_stack_base: 0,
         }
+    }
+
+    /// Construct a parser targeting an `Ast` with `root_mode` and optional span recording.
+    pub(crate) fn new_with_mode(
+        cursor: Cursor<'tok, 'src>,
+        src: &'src str,
+        ctx: &'ctx ParseContext,
+        config: &'ctx ParseConfig,
+        root_mode: ContentMode,
+        record_spans: bool,
+    ) -> Self {
+        let est = cursor.len().saturating_add(4);
+        let ast = Ast::with_capacity_and_mode(est, root_mode);
+        let spans = if record_spans {
+            let mut s = Vec::with_capacity(est);
+            // Slot 0 is reserved for `Node::Root`.
+            s.push(Some((NonZeroU32::MIN, Span::point(0))));
+            Some(s)
+        } else {
+            None
+        };
+        let items_buf = Vec::with_capacity(cursor.len().clamp(8, 64));
+        Self::init_with(cursor, src, ctx, config, ast, spans, items_buf)
+    }
+
+    /// Construct a span-less parser reusing buffers from `ast_buf` and `items_buf`.
+    pub(crate) fn new_with_scratch(
+        cursor: Cursor<'tok, 'src>,
+        src: &'src str,
+        ctx: &'ctx ParseContext,
+        config: &'ctx ParseConfig,
+        root_mode: ContentMode,
+        ast_buf: &mut Ast,
+        items_buf_slot: &mut Vec<NodeId>,
+    ) -> Self {
+        let est = cursor.len().saturating_add(4);
+        let mut ast = std::mem::replace(ast_buf, Ast::empty_placeholder());
+        ast.reset_for_reuse(root_mode, est);
+        let mut items_buf = std::mem::take(items_buf_slot);
+        items_buf.clear();
+        let min_items = cursor.len().clamp(8, 64);
+        if items_buf.capacity() < min_items {
+            items_buf.reserve(min_items);
+        }
+        Self::init_with(cursor, src, ctx, config, ast, None, items_buf)
+    }
+
+    /// Consume a 3-token single-character braced sequence `{c}` at the cursor.
+    ///
+    /// Returns `(ch, char_span, group_span)` and advances the cursor past `}`
+    /// when the upcoming tokens are `[LBrace, Char(ch), RBrace]`.
+    #[inline]
+    pub(crate) fn try_eat_braced_math_char(&mut self) -> Option<(char, Span, Span)> {
+        let pos = self.cursor.pos();
+        let toks = self.cursor.tokens_slice();
+        if pos + 2 < toks.len()
+            && toks[pos] == Token::LBrace
+            && let Token::Char(ch) = toks[pos + 1]
+            && toks[pos + 2] == Token::RBrace
+        {
+            let spans = self.cursor.spans_slice();
+            let char_span = spans[pos + 1];
+            let group_span = Span::new(spans[pos].start, spans[pos + 2].end);
+            self.cursor.set_pos(pos + 3);
+            Some((ch, char_span, group_span))
+        } else {
+            None
+        }
+    }
+
+    /// Return reusable buffers into `ast_buf`/`items_buf_slot` and yield `(has_errors, raw_diagnostics)`.
+    #[inline]
+    pub(crate) fn finish_into_scratch(
+        self,
+        ast_buf: &mut Ast,
+        items_buf_slot: &mut Vec<NodeId>,
+    ) -> (bool, Vec<ParseDiagnostic>) {
+        *ast_buf = self.ast;
+        *items_buf_slot = self.items_buf;
+        (self.has_errors, self.diagnostics)
+    }
+
+    /// Allocate a leaf node directly into the AST arena and record its span.
+    #[inline]
+    pub(crate) fn alloc_leaf(&mut self, node: Node, span: Span) -> NodeId {
+        let id = self.ast.parser_alloc_leaf(node);
+        if let Some(spans) = self.spans.as_mut() {
+            spans.push(Some((id.version(), span)));
+        }
+        id
+    }
+
+    /// Allocate a compound node into the AST arena, wiring parent links and span.
+    #[inline]
+    pub(crate) fn alloc_node(&mut self, node: Node, span: Span) -> NodeId {
+        let id = self.ast.parser_alloc_node(node);
+        if let Some(spans) = self.spans.as_mut() {
+            spans.push(Some((id.version(), span)));
+        }
+        id
+    }
+
+    /// Allocate an `Error` leaf node and mark `has_errors`.
+    #[inline]
+    pub(crate) fn alloc_error(&mut self, message: String, snippet: String, span: Span) -> NodeId {
+        self.has_errors = true;
+        self.alloc_leaf(
+            Node::Error {
+                message: message.into_boxed_str(),
+                snippet: snippet.into_boxed_str(),
+            },
+            span,
+        )
+    }
+
+    /// Override the recorded span for `id` (used when unwrapping single-item folds
+    /// or attaching script marker spans).
+    #[inline]
+    pub(crate) fn set_span(&mut self, id: NodeId, span: Span) {
+        if let Some(spans) = self.spans.as_mut() {
+            spans[id.index()] = Some((id.version(), span));
+        }
+    }
+
+    /// Read the recorded span for `id` (or zero-width point span when spans are disabled).
+    #[inline]
+    pub(crate) fn node_span(&self, id: NodeId) -> Span {
+        if let Some(spans) = self.spans.as_ref() {
+            spans[id.index()].map_or(Span::point(0), |(_, s)| s)
+        } else {
+            Span::point(0)
+        }
+    }
+
+    /// Aggregate span across `items` (`first.start..last.end`), or a point span at `fallback`.
+    #[inline]
+    pub(crate) fn items_span(&self, items: &[NodeId], fallback: usize) -> Span {
+        if self.spans.is_none() {
+            return Span::point(fallback);
+        }
+        match (items.first(), items.last()) {
+            (Some(&first), Some(&last)) => {
+                Span::new(self.node_span(first).start, self.node_span(last).end)
+            }
+            _ => Span::point(fallback),
+        }
+    }
+
+    /// Discard AST nodes and recorded spans allocated since `watermark`.
+    #[inline]
+    pub(crate) fn truncate_ast(&mut self, watermark: usize, prev_has_errors: bool) {
+        if self.ast.slot_capacity() > watermark {
+            self.ast.parser_truncate(watermark);
+            if let Some(spans) = self.spans.as_mut() {
+                spans.truncate(watermark);
+            }
+        }
+        self.has_errors = prev_has_errors;
+    }
+
+    /// Extract `self.items_buf[base..]` into a pooled `Vec<NodeId>` and truncate
+    /// `items_buf` back to `base`.
+    #[inline]
+    pub(crate) fn take_items_from(&mut self, base: usize) -> Vec<NodeId> {
+        let out = self.ast.take_child_vec_from_slice(&self.items_buf[base..]);
+        self.items_buf.truncate(base);
+        out
+    }
+
+    /// Fold `self.items_buf[base..]` into a single node without allocating a Vec for 0 or 1 item.
+    #[inline]
+    pub(crate) fn fold_items_from(&mut self, mode: ContentMode, base: usize, span: Span) -> NodeId {
+        let len = self.items_buf.len() - base;
+        match len {
+            0 => self.alloc_leaf(
+                Node::Group {
+                    mode,
+                    kind: GroupKind::Implicit,
+                    children: Vec::new(),
+                },
+                span,
+            ),
+            1 => {
+                let child = self.items_buf.pop().expect("checked len == 1");
+                self.set_span(child, span);
+                child
+            }
+            _ => {
+                let children = self.take_items_from(base);
+                self.alloc_node(
+                    Node::Group {
+                        mode,
+                        kind: GroupKind::Implicit,
+                        children,
+                    },
+                    span,
+                )
+            }
+        }
+    }
+
+    /// Fold argument content in `self.items_buf[base..]` without unwrapping a sole brace group.
+    #[inline]
+    pub(crate) fn fold_argument_from(
+        &mut self,
+        mode: ContentMode,
+        base: usize,
+        span: Span,
+    ) -> NodeId {
+        let len = self.items_buf.len() - base;
+        if len == 1 {
+            let child = self.items_buf[base];
+            let is_brace = matches!(
+                self.ast.node(child),
+                Node::Group {
+                    kind: GroupKind::Explicit | GroupKind::Implicit,
+                    ..
+                }
+            );
+            if is_brace {
+                let children = self.take_items_from(base);
+                return self.alloc_node(
+                    Node::Group {
+                        mode,
+                        kind: GroupKind::Implicit,
+                        children,
+                    },
+                    span,
+                );
+            }
+        }
+        self.fold_items_from(mode, base, span)
+    }
+
+    /// Consume the parser and return `(ast, spans, has_errors, raw_diagnostics)`.
+    #[inline]
+    pub(crate) fn into_parts(self) -> (Ast, NodeMap<Span>, bool, Vec<ParseDiagnostic>) {
+        let span_map = match self.spans {
+            Some(raw) => NodeMap::from_raw_slots(raw),
+            None => NodeMap::new(),
+        };
+        (self.ast, span_map, self.has_errors, self.diagnostics)
     }
 
     /// Whether `\\` skips spaces before an optional `[...]` argument in the
@@ -239,12 +537,6 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
     #[inline]
     pub(crate) fn diagnostics(&self) -> &[ParseDiagnostic] {
         &self.diagnostics
-    }
-
-    /// Consume the parser and return its raw emitted diagnostics.
-    #[inline]
-    pub(crate) fn into_diagnostics(self) -> Vec<ParseDiagnostic> {
-        self.diagnostics
     }
 
     /// Slice the original source snippet for `span`, defaulting to empty on
@@ -353,6 +645,19 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         result
     }
 
+    /// Returns `true` when one additional recursion level is permitted.
+    #[inline]
+    pub(crate) fn can_descend_recursion(&self) -> bool {
+        self.recursion_depth < MAX_RECURSION_DEPTH
+    }
+
+    /// Returns `true` when both an additional explicit group level and an
+    /// additional recursion level are permitted.
+    #[inline]
+    pub(crate) fn can_descend_group_and_recursion(&self) -> bool {
+        self.group_depth < self.config.max_group_depth && self.recursion_depth < MAX_RECURSION_DEPTH
+    }
+
     /// Guard explicit `{...}` group nesting against `config.max_group_depth`.
     ///
     /// Returns `None` without calling `f` when the limit has already been
@@ -389,12 +694,14 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         result
     }
 
-    /// Capture the current cursor index and diagnostic count.
+    /// Capture the current cursor index, diagnostic count, and AST watermark.
     #[inline]
     pub(crate) fn checkpoint(&self) -> Checkpoint {
         Checkpoint {
             pos: self.cursor.pos(),
             diag_len: self.diagnostics.len(),
+            ast_len: self.ast.slot_capacity(),
+            has_errors: self.has_errors,
             #[cfg(debug_assertions)]
             context_depth: self.context_stack.len(),
             #[cfg(debug_assertions)]
@@ -402,7 +709,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         }
     }
 
-    /// Restore the cursor and truncate diagnostics emitted since `cp`.
+    /// Restore the cursor, truncate diagnostics, and roll back AST nodes allocated since `cp`.
     #[inline]
     pub(crate) fn rewind(&mut self, cp: Checkpoint) {
         #[cfg(debug_assertions)]
@@ -420,6 +727,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         }
         self.cursor.set_pos(cp.pos);
         self.diagnostics.truncate(cp.diag_len);
+        self.truncate_ast(cp.ast_len, cp.has_errors);
         for env in &mut self.env_stack {
             if env.eof_reported_at.is_some_and(|idx| idx >= cp.diag_len) {
                 env.eof_reported_at = None;

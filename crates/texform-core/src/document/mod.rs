@@ -35,7 +35,6 @@ use crate::ast::{
     Argument, ArgumentKind, ArgumentSlot, ArgumentValue, Ast, ContentMode, Delimiter, GroupKind,
     Node, NodeId as RawNodeId, NodeMap, ParentLink, Slot,
 };
-use crate::parse::tree::SpanTree;
 use crate::parse::{KnowledgeBase, ParseDiagnostic, Span};
 use crate::serialize::{
     FragmentedLatex, SerializeError, SerializeOptions, serialize, serialize_fragmented,
@@ -292,26 +291,26 @@ impl Document {
         Ok(Ast::from_syntax_root(node))
     }
 
-    /// Internal: build from syntax plus the parser's positional span subtree.
-    pub(crate) fn from_syntax_with_spans(
+    /// Internal: build directly from a parser-produced `Ast` and dense span table.
+    pub(crate) fn from_parser_ast(
         knowledge_base: &KnowledgeBase,
-        node: &SyntaxNode,
-        span_tree: &SpanTree,
+        ast: Ast,
+        spans: NodeMap<Span>,
+        has_errors: bool,
     ) -> Document {
-        // Parser output is audited separately; do not add a second tree walk here.
-        let ast = Ast::from_syntax_root(node);
-        let mut doc = Document {
-            has_errors: ast.contains_error(),
+        #[cfg(debug_assertions)]
+        {
+            ast.assert_invariants();
+            debug_assert_eq!(has_errors, ast.contains_error());
+        }
+        Document {
             ast,
-            spans: NodeMap::new(),
+            spans,
+            has_errors,
             id: next_document_id(),
             knowledge_base: knowledge_base.clone(),
             detached_modes: NodeMap::new(),
-        };
-        let mut spans = NodeMap::new();
-        Self::assign_spans(&doc.ast, node, doc.ast.root(), span_tree, &mut spans);
-        doc.spans = spans;
-        doc
+        }
     }
 
     fn root_mode(&self) -> ContentMode {
@@ -622,254 +621,6 @@ impl Document {
         }
         for (child, slot) in self.ast.edges(id) {
             self.collect_node_spans(child, &format!("{path}.{}", NodeSlot::from(slot)), out);
-        }
-    }
-
-    /// Attach parser spans by walking the syntax tree, the arena, and the
-    /// positional [`SpanTree`] in lockstep. The span subtree mirrors the syntax
-    /// structure, so each node reads its span directly and recurses into the
-    /// child subtrees in the order documented on [`SpanTree`] — no path strings
-    /// and no hashing.
-    fn assign_spans(
-        ast: &Ast,
-        syntax: &SyntaxNode,
-        id: RawNodeId,
-        span_tree: &SpanTree,
-        out: &mut NodeMap<Span>,
-    ) {
-        out.insert(id, span_tree.span);
-
-        match (syntax, ast.node(id)) {
-            (
-                SyntaxNode::Root {
-                    children: syntax_children,
-                    ..
-                },
-                Node::Root { children, .. },
-            )
-            | (
-                SyntaxNode::Group {
-                    children: syntax_children,
-                    ..
-                },
-                Node::Group { children, .. },
-            ) => {
-                debug_assert_eq!(syntax_children.len(), children.len());
-                debug_assert_eq!(
-                    span_tree.kids.len(),
-                    children.len(),
-                    "SpanTree child count mismatch for container node"
-                );
-                for ((syntax_child, ast_child), kid) in syntax_children
-                    .iter()
-                    .zip(children.iter())
-                    .zip(span_tree.kids.iter())
-                {
-                    Self::assign_spans(ast, syntax_child, *ast_child, kid, out);
-                }
-            }
-            (
-                SyntaxNode::Command {
-                    args: syntax_args, ..
-                },
-                Node::Command { args: ast_args, .. },
-            )
-            | (
-                SyntaxNode::Declarative {
-                    args: syntax_args, ..
-                },
-                Node::Declarative { args: ast_args, .. },
-            ) => {
-                let mut cursor = 0;
-                Self::assign_arg_spans(
-                    ast,
-                    syntax_args,
-                    ast_args,
-                    &span_tree.kids,
-                    &mut cursor,
-                    out,
-                );
-                debug_assert_eq!(
-                    cursor,
-                    span_tree.kids.len(),
-                    "SpanTree child count mismatch for command/declarative node"
-                );
-            }
-            (
-                SyntaxNode::Infix {
-                    args: syntax_args,
-                    left: syntax_left,
-                    right: syntax_right,
-                    ..
-                },
-                Node::Infix {
-                    args: ast_args,
-                    left,
-                    right,
-                    ..
-                },
-            ) => {
-                let mut cursor = 0;
-                debug_assert!(
-                    cursor < span_tree.kids.len(),
-                    "SpanTree missing left child for infix node"
-                );
-                if let Some(kid) = span_tree.kids.get(cursor) {
-                    Self::assign_spans(ast, syntax_left, *left, kid, out);
-                    cursor += 1;
-                }
-                Self::assign_arg_spans(
-                    ast,
-                    syntax_args,
-                    ast_args,
-                    &span_tree.kids,
-                    &mut cursor,
-                    out,
-                );
-                debug_assert!(
-                    cursor < span_tree.kids.len(),
-                    "SpanTree missing right child for infix node"
-                );
-                if let Some(kid) = span_tree.kids.get(cursor) {
-                    Self::assign_spans(ast, syntax_right, *right, kid, out);
-                    cursor += 1;
-                }
-                debug_assert_eq!(
-                    cursor,
-                    span_tree.kids.len(),
-                    "SpanTree child count mismatch for infix node"
-                );
-            }
-            (
-                SyntaxNode::Environment {
-                    args: syntax_args,
-                    body: syntax_body,
-                    ..
-                },
-                Node::Environment {
-                    args: ast_args,
-                    body,
-                    ..
-                },
-            ) => {
-                let mut cursor = 0;
-                Self::assign_arg_spans(
-                    ast,
-                    syntax_args,
-                    ast_args,
-                    &span_tree.kids,
-                    &mut cursor,
-                    out,
-                );
-                debug_assert!(
-                    cursor < span_tree.kids.len(),
-                    "SpanTree missing body child for environment node"
-                );
-                if let Some(kid) = span_tree.kids.get(cursor) {
-                    Self::assign_spans(ast, syntax_body, *body, kid, out);
-                    cursor += 1;
-                }
-                debug_assert_eq!(
-                    cursor,
-                    span_tree.kids.len(),
-                    "SpanTree child count mismatch for environment node"
-                );
-            }
-            (
-                SyntaxNode::Scripted {
-                    base: syntax_base,
-                    subscript: syntax_subscript,
-                    superscript: syntax_superscript,
-                },
-                Node::Scripted {
-                    base,
-                    subscript,
-                    superscript,
-                },
-            ) => {
-                let expected_kids =
-                    1 + usize::from(subscript.is_some()) + usize::from(superscript.is_some());
-                debug_assert_eq!(
-                    span_tree.kids.len(),
-                    expected_kids,
-                    "SpanTree child count mismatch for scripted node"
-                );
-                let mut cursor = 0;
-                if let Some(kid) = span_tree.kids.get(cursor) {
-                    Self::assign_spans(ast, syntax_base, *base, kid, out);
-                    cursor += 1;
-                }
-                if let (Some(syntax), Some(ast_id)) = (syntax_subscript, subscript)
-                    && let Some(kid) = span_tree.kids.get(cursor)
-                {
-                    Self::assign_spans(ast, syntax, *ast_id, kid, out);
-                    cursor += 1;
-                }
-                if let (Some(syntax), Some(ast_id)) = (syntax_superscript, superscript)
-                    && let Some(kid) = span_tree.kids.get(cursor)
-                {
-                    Self::assign_spans(ast, syntax, *ast_id, kid, out);
-                    cursor += 1;
-                }
-                debug_assert_eq!(cursor, span_tree.kids.len());
-            }
-            (SyntaxNode::Char(_), Node::Char(_))
-            | (SyntaxNode::Text(_), Node::Text(_))
-            | (SyntaxNode::Prime { .. }, Node::Prime { .. })
-            | (SyntaxNode::ActiveSpace, Node::ActiveSpace)
-            | (SyntaxNode::AlignmentTab, Node::AlignmentTab)
-            | (SyntaxNode::Error { .. }, Node::Error { .. }) => {
-                debug_assert_eq!(
-                    span_tree.kids.len(),
-                    0,
-                    "SpanTree leaf node must not have children"
-                );
-            }
-            _ => {
-                debug_assert!(
-                    false,
-                    "SyntaxNode and Ast Node diverged during assign_spans"
-                );
-            }
-        }
-    }
-
-    /// Recurse into each content-bearing argument slot, consuming one span
-    /// subtree from `kids` per slot via `cursor`. The producer pushes exactly
-    /// one subtree per content slot in slot order, so the cursor stays aligned.
-    fn assign_arg_spans(
-        ast: &Ast,
-        syntax_args: &[syntax_node::ArgumentSlot],
-        ast_args: &[ArgumentSlot],
-        kids: &[SpanTree],
-        cursor: &mut usize,
-        out: &mut NodeMap<Span>,
-    ) {
-        debug_assert_eq!(syntax_args.len(), ast_args.len());
-        for (syntax_slot, ast_slot) in syntax_args.iter().zip(ast_args.iter()) {
-            let (Some(syntax_arg), Some(ast_arg)) = (syntax_slot, ast_slot) else {
-                continue;
-            };
-            if let (
-                syntax_node::ArgumentValue::MathContent(syntax_node)
-                | syntax_node::ArgumentValue::TextContent(syntax_node)
-                | syntax_node::ArgumentValue::OperatorNameContent(syntax_node),
-                ArgumentValue::MathContent(ast_id)
-                | ArgumentValue::TextContent(ast_id)
-                | ArgumentValue::OperatorNameContent(ast_id),
-            ) = (&syntax_arg.value, &ast_arg.value)
-            {
-                debug_assert!(
-                    *cursor < kids.len(),
-                    "SpanTree missing child for content argument slot (cursor={}, kids={})",
-                    *cursor,
-                    kids.len()
-                );
-                if let Some(kid) = kids.get(*cursor) {
-                    Self::assign_spans(ast, syntax_node, *ast_id, kid, out);
-                    *cursor += 1;
-                }
-            }
         }
     }
 }

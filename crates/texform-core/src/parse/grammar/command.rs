@@ -1,14 +1,14 @@
 //! Control-sequence dispatch for math and text modes (prefix, declarative,
 //! escaped symbols, bare delimiter controls, mode errors, and unknown commands).
 
-use texform_interface::syntax_node::{ContentMode, SyntaxNode};
+use texform_interface::syntax_node::ContentMode;
 
+use crate::ast::{AstStr, Node, NodeId};
 use crate::knowledge::{ArgSpec, CommandKind};
 use crate::lexer::Token;
 use crate::parse::diagnostics;
 use crate::parse::parser::{PResult, ParseAbort, RecoveryHint, TokenParser};
 use crate::parse::result::Span;
-use crate::parse::tree::{self, ParsedNode};
 
 /// Map the seven TeX escaped symbol control sequences to their literal characters.
 #[inline]
@@ -56,7 +56,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         &mut self,
         name: &'src str,
         head_span: Span,
-    ) -> PResult<ParsedNode> {
+    ) -> PResult<NodeId> {
         match name {
             "left" => return self.parse_delimited_group(),
             "begin" => return self.parse_environment(ContentMode::Math, head_span),
@@ -95,7 +95,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
 
         if let Some(ch) = escaped_symbol_char(name) {
             self.cursor.bump();
-            return Ok(ParsedNode::leaf(SyntaxNode::Char(ch), head_span));
+            return Ok(self.alloc_leaf(Node::Char(ch), head_span));
         }
 
         if self
@@ -104,9 +104,9 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             .is_some()
         {
             self.cursor.bump();
-            return Ok(ParsedNode::leaf(
-                SyntaxNode::Command {
-                    name: name.to_owned(),
+            return Ok(self.alloc_leaf(
+                Node::Command {
+                    name: AstStr::from(name),
                     args: Vec::new(),
                     known: true,
                 },
@@ -145,7 +145,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         &mut self,
         name: &'src str,
         head_span: Span,
-    ) -> PResult<ParsedNode> {
+    ) -> PResult<NodeId> {
         match name {
             "(" => {
                 // If `\(` has no matching `\)`, fall back to command parsing
@@ -188,7 +188,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
 
         if let Some(ch) = escaped_symbol_char(name) {
             self.cursor.bump();
-            return Ok(ParsedNode::leaf(SyntaxNode::Char(ch), head_span));
+            return Ok(self.alloc_leaf(Node::Char(ch), head_span));
         }
 
         if let Some(meta) = self.ctx.lookup_command(name, ContentMode::Text) {
@@ -231,27 +231,24 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         head_span: Span,
         args_spec: &'static [ArgSpec],
         is_declarative: bool,
-    ) -> PResult<ParsedNode> {
+    ) -> PResult<NodeId> {
         let cmd_start_pos = self.cursor.pos();
         self.cursor.bump();
 
-        let build_node = |args| {
-            if is_declarative {
-                SyntaxNode::Declarative {
-                    name: name.to_owned(),
-                    args,
+        if args_spec.is_empty() {
+            let node = if is_declarative {
+                Node::Declarative {
+                    name: AstStr::from(name),
+                    args: Vec::new(),
                 }
             } else {
-                SyntaxNode::Command {
-                    name: name.to_owned(),
-                    args,
+                Node::Command {
+                    name: AstStr::from(name),
+                    args: Vec::new(),
                     known: true,
                 }
-            }
-        };
-
-        if args_spec.is_empty() {
-            return Ok(ParsedNode::leaf(build_node(Vec::new()), head_span));
+            };
+            return Ok(self.alloc_leaf(node, head_span));
         }
 
         // `\\` is the only command whose optional `[...]` argument spacing
@@ -263,17 +260,28 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         } else {
             "command argument"
         };
-        let cmd_args = self
+        let args = self
             .parse_argument_slots(args_spec, context_label, allow_row_break_opt_space)
             .map_err(downgrade_inner_arg_abort)?;
 
         let span = self.cursor.span_of_range(cmd_start_pos..self.cursor.pos());
-        let (args, span_kids) = tree::decompose_args(cmd_args);
-        Ok(ParsedNode::with_kids(build_node(args), span, span_kids))
+        let node = if is_declarative {
+            Node::Declarative {
+                name: AstStr::from(name),
+                args,
+            }
+        } else {
+            Node::Command {
+                name: AstStr::from(name),
+                args,
+                known: true,
+            }
+        };
+        Ok(self.alloc_node(node, span))
     }
 
     /// Handle an unrecognized control sequence according to `config.reject_unknown`.
-    fn parse_unknown_command(&mut self, name: &'src str, head_span: Span) -> PResult<ParsedNode> {
+    fn parse_unknown_command(&mut self, name: &'src str, head_span: Span) -> PResult<NodeId> {
         if self.config.reject_unknown {
             return self.fail_err(
                 diagnostics::unknown_command(name, head_span),
@@ -281,9 +289,9 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             );
         }
         self.cursor.bump();
-        Ok(ParsedNode::leaf(
-            SyntaxNode::Command {
-                name: name.to_owned(),
+        Ok(self.alloc_leaf(
+            Node::Command {
+                name: AstStr::from(name),
                 args: Vec::new(),
                 known: false,
             },

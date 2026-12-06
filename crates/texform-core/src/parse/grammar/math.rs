@@ -2,15 +2,15 @@
 
 use std::ops::Range;
 
-use texform_interface::syntax_node::{ContentMode, GroupKind, SyntaxNode};
+use texform_interface::syntax_node::ContentMode;
 
+use crate::ast::{AstStr, GroupKind, Node, NodeId, ThinArgs};
 use crate::knowledge::CommandKind;
 use crate::lexer::Token;
 use crate::parse::cursor::token_as_literal_char;
 use crate::parse::diagnostics;
 use crate::parse::parser::{MathStop, PResult, RecoveryHint, TokenParser, is_math_hard_stop};
 use crate::parse::result::Span;
-use crate::parse::tree::{self, ParsedNode, SpanTree};
 
 /// Tracks how a math item's superscript was built to detect double-exponent errors.
 ///
@@ -19,11 +19,12 @@ use crate::parse::tree::{self, ParsedNode, SpanTree};
 /// intervening subscript (`f'_a'`) is a double-exponent error.
 enum SupState {
     Prime {
-        node: ParsedNode,
+        count: usize,
+        span: Span,
         token_range: Range<usize>,
     },
-    Explicit(ParsedNode),
-    Mixed(ParsedNode),
+    Explicit(NodeId),
+    Mixed(NodeId),
 }
 
 /// Tokens that can never begin a script operand. `]` and `&` are valid math
@@ -42,10 +43,10 @@ fn is_script_operand_boundary(token: Option<Token<'_>>) -> bool {
 /// `\hdashline`). Separators never bind following scripts, wherever they
 /// appear in a list, so a script after them starts an empty-base item.
 #[inline]
-fn is_cell_separator(node: &SyntaxNode) -> bool {
+fn is_cell_separator(node: &Node) -> bool {
     match node {
-        SyntaxNode::AlignmentTab => true,
-        SyntaxNode::Command { name, known, .. } => match name.as_str() {
+        Node::AlignmentTab => true,
+        Node::Command { name, known, .. } => match name.as_str() {
             "\\" | "cr" | "newline" => true,
             "middle" | "hline" | "hdashline" => *known,
             _ => false,
@@ -102,73 +103,59 @@ impl MathBoundaryKind {
     }
 }
 
-/// Wrap a segment's `Infix` in the segment container: an implicit math group
-/// whose sole child is the `Infix`, spanning exactly the `Infix`.
-fn wrap_segment_infix(infix: ParsedNode) -> ParsedNode {
-    let span = infix.span;
-    let (node, tree) = infix.into_span_tree();
-    ParsedNode::with_kids(
-        SyntaxNode::Group {
-            mode: ContentMode::Math,
-            kind: GroupKind::Implicit,
-            children: vec![node],
-        },
-        span,
-        vec![tree],
-    )
-}
-
-/// Empty implicit group used as a synthetic script base at byte offset `pos`.
-#[inline]
-fn empty_script_base(pos: usize) -> ParsedNode {
-    ParsedNode::leaf(SyntaxNode::empty_group(ContentMode::Math), Span::point(pos))
-}
-
-/// Assemble a [`SyntaxNode::Scripted`] node with `[base, subscript?, superscript?]`
-/// child span ordering.
-fn fold_scripted(
-    base: ParsedNode,
-    subscript: Option<ParsedNode>,
-    superscript: Option<ParsedNode>,
-    span: Span,
-) -> ParsedNode {
-    let mut span_kids = Vec::with_capacity(
-        1 + usize::from(subscript.is_some()) + usize::from(superscript.is_some()),
-    );
-    let (base_node, base_tree) = base.into_span_tree();
-    span_kids.push(base_tree);
-
-    let sub_node = subscript.map(|sub| {
-        let (node, tree) = sub.into_span_tree();
-        span_kids.push(tree);
-        Box::new(node)
-    });
-    let sup_node = superscript.map(|sup| {
-        let (node, tree) = sup.into_span_tree();
-        span_kids.push(tree);
-        Box::new(node)
-    });
-
-    ParsedNode::with_kids(
-        SyntaxNode::Scripted {
-            base: Box::new(base_node),
-            subscript: sub_node,
-            superscript: sup_node,
-        },
-        span,
-        span_kids,
-    )
-}
-
 impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
+    /// Wrap a segment's `Infix` in the segment container: an implicit math group
+    /// whose sole child is the `Infix`, spanning exactly the `Infix`.
+    #[inline]
+    fn wrap_segment_infix(&mut self, infix: NodeId) -> NodeId {
+        let span = self.node_span(infix);
+        self.alloc_node(
+            Node::Group {
+                mode: ContentMode::Math,
+                kind: GroupKind::Implicit,
+                children: vec![infix],
+            },
+            span,
+        )
+    }
+
+    /// Empty implicit group used as a synthetic script base at byte offset `pos`.
+    #[inline]
+    fn empty_script_base(&mut self, pos: usize) -> NodeId {
+        self.alloc_leaf(
+            Node::Group {
+                mode: ContentMode::Math,
+                kind: GroupKind::Implicit,
+                children: Vec::new(),
+            },
+            Span::point(pos),
+        )
+    }
+
+    /// Assemble a [`Node::Scripted`] node.
+    #[inline]
+    fn fold_scripted(
+        &mut self,
+        base: NodeId,
+        subscript: Option<NodeId>,
+        superscript: Option<NodeId>,
+        span: Span,
+    ) -> NodeId {
+        self.alloc_node(
+            Node::Scripted {
+                base,
+                subscript,
+                superscript,
+            },
+            span,
+        )
+    }
+
     /// Returns `true` if `name` is registered as an infix command in either mode.
     #[inline]
     pub(super) fn is_infix_command(&self, name: &str) -> bool {
         self.is_math_infix_command(name)
-            || self
-                .ctx
-                .lookup_command(name, ContentMode::Text)
-                .is_some_and(|meta| meta.kind == CommandKind::Infix)
+            || self.ctx.catalog(ContentMode::Text).is_infix_command(name)
     }
 
     /// Returns `true` if `name` is registered as an infix command in math mode.
@@ -178,18 +165,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
     /// parsed as an ordinary item and reports a mode error.
     #[inline]
     fn is_math_infix_command(&self, name: &str) -> bool {
-        self.ctx
-            .lookup_command(name, ContentMode::Math)
-            .is_some_and(|meta| meta.kind == CommandKind::Infix)
-    }
-
-    /// Single source of truth for math content loop stop boundaries.
-    #[inline]
-    pub(super) fn is_math_stop(&self, token: Option<Token<'_>>) -> bool {
-        if is_math_hard_stop(token, self.math_stop()) {
-            return true;
-        }
-        matches!(token, Some(Token::ControlSeq(name)) if self.is_math_infix_command(name))
+        self.ctx.catalog(ContentMode::Math).is_infix_command(name)
     }
 
     /// Classify the next token as a list boundary of a `list_kind` list.
@@ -226,84 +202,124 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
     ///
     /// Consumes leading and trailing insignificant whitespace so the enclosing
     /// span covers the full padded math sequence.
-    pub(super) fn parse_math_content(
-        &mut self,
-        list_kind: MathListKind,
-    ) -> PResult<Vec<ParsedNode>> {
+    pub(super) fn parse_math_content_into(&mut self, list_kind: MathListKind) -> PResult<usize> {
         self.with_recursion(|p| {
-            let mut out: Vec<ParsedNode> = Vec::new();
+            let base = p.items_buf.len();
             let mut has_boundary = false;
             let mut at_row_start = true;
 
-            loop {
-                p.cursor.skip_ws();
-                let round_start = p.cursor.pos();
-                if is_math_hard_stop(p.cursor.peek(), p.math_stop()) {
-                    break;
-                }
-
-                if let Some(boundary) = p.is_math_boundary(list_kind, at_row_start) {
-                    if !has_boundary {
-                        has_boundary = true;
-                        // Only an infix tail produces an `Infix` item, and it
-                        // consumes its whole segment, so a sole `Infix` is the
-                        // first segment's infix.
-                        if out.len() == 1 && matches!(out[0].node, SyntaxNode::Infix { .. }) {
-                            let infix = out.pop().expect("checked len == 1");
-                            out.push(wrap_segment_infix(infix));
-                        }
-                    }
-                    let cp = p.checkpoint();
-                    let node = match p.parse_math_item() {
-                        Ok(node) => node,
-                        Err(abort) => p.recover_item(cp, abort.hint, ContentMode::Math)?,
-                    };
-                    out.push(node);
-                    at_row_start = boundary.starts_row();
-                    debug_assert!(p.cursor.pos() > round_start);
-                    continue;
-                }
-
-                let seg_start = out.len();
-                let segment_start = p.cursor.byte_pos();
+            let res: PResult<()> = (|| {
                 loop {
                     p.cursor.skip_ws();
-                    if p.is_math_stop(p.cursor.peek())
-                        || p.is_math_boundary(list_kind, false).is_some()
-                    {
+                    let round_start = p.cursor.pos();
+                    if is_math_hard_stop(p.cursor.peek(), p.math_stop()) {
                         break;
                     }
-                    let cp = p.checkpoint();
-                    let item = match p.parse_math_item() {
-                        Ok(item) => item,
-                        Err(abort) => p.recover_item(cp, abort.hint, ContentMode::Math)?,
-                    };
-                    out.push(item);
-                }
-                if out.len() > seg_start {
-                    at_row_start = false;
+
+                    if let Some(boundary) = p.is_math_boundary(list_kind, at_row_start) {
+                        if !has_boundary {
+                            has_boundary = true;
+                            // Only an infix tail produces an `Infix` item, and it
+                            // consumes its whole segment, so a sole `Infix` is the
+                            // first segment's infix.
+                            if p.items_buf.len() == base + 1
+                                && matches!(p.ast.node(p.items_buf[base]), Node::Infix { .. })
+                            {
+                                let infix = p.items_buf.pop().expect("checked len == 1");
+                                let wrapped = p.wrap_segment_infix(infix);
+                                p.items_buf.push(wrapped);
+                            }
+                        }
+                        let cp = p.checkpoint();
+                        let node = match p.parse_math_item() {
+                            Ok(node) => node,
+                            Err(abort) => p.recover_item(cp, abort.hint, ContentMode::Math)?,
+                        };
+                        p.items_buf.push(node);
+                        at_row_start = boundary.starts_row();
+                        debug_assert!(p.cursor.pos() > round_start);
+                        continue;
+                    }
+
+                    let seg_start = p.items_buf.len();
+                    let segment_start = p.cursor.byte_pos();
+                    loop {
+                        p.cursor.skip_ws();
+                        match p.cursor.peek() {
+                            None | Some(Token::RBrace | Token::MathShift) => break,
+                            Some(Token::Char(ch)) => {
+                                // Fast path for unscripted ordinary math chars:
+                                // bypasses stop/boundary checks, checkpointing,
+                                // and item/atom dispatch.
+                                let next_non_ws = p.cursor.peek_at_non_ws_after(1);
+                                if !matches!(
+                                    next_non_ws,
+                                    Some(Token::Superscript | Token::Subscript | Token::Prime(_))
+                                ) {
+                                    let span = p.cursor.peek_span();
+                                    p.cursor.bump();
+                                    let id = p.alloc_leaf(Node::Char(ch), span);
+                                    p.items_buf.push(id);
+                                    continue;
+                                }
+                            }
+                            Some(Token::Alignment) => break,
+                            Some(Token::ControlSeq(name))
+                                if is_math_hard_stop(
+                                    Some(Token::ControlSeq(name)),
+                                    p.math_stop(),
+                                ) || p.is_math_infix_command(name)
+                                    || p.is_math_boundary(list_kind, false).is_some() =>
+                            {
+                                break;
+                            }
+                            _ => {}
+                        }
+                        let cp = p.checkpoint();
+                        let item = match p.parse_math_item() {
+                            Ok(item) => item,
+                            Err(abort) => p.recover_item(cp, abort.hint, ContentMode::Math)?,
+                        };
+                        p.items_buf.push(item);
+                    }
+                    if p.items_buf.len() > seg_start {
+                        at_row_start = false;
+                    }
+
+                    if let Some(Token::ControlSeq(name)) = p.cursor.peek()
+                        && p.is_math_infix_command(name)
+                        && let Some(meta) = p.ctx.lookup_command(name, ContentMode::Math)
+                        && meta.kind == CommandKind::Infix
+                    {
+                        let args_spec = meta.argspec.args;
+                        let infix_node = p.parse_infix_tail(
+                            list_kind,
+                            seg_start,
+                            segment_start,
+                            name,
+                            args_spec,
+                        )?;
+                        at_row_start = false;
+                        let item = if has_boundary {
+                            p.wrap_segment_infix(infix_node)
+                        } else {
+                            infix_node
+                        };
+                        p.items_buf.push(item);
+                    }
+                    debug_assert!(p.cursor.pos() > round_start);
                 }
 
-                if let Some(Token::ControlSeq(name)) = p.cursor.peek()
-                    && let Some(meta) = p.ctx.lookup_command(name, ContentMode::Math)
-                    && meta.kind == CommandKind::Infix
-                {
-                    let args_spec = meta.argspec.args;
-                    let leading = out.split_off(seg_start);
-                    let infix_node =
-                        p.parse_infix_tail(list_kind, leading, segment_start, name, args_spec)?;
-                    at_row_start = false;
-                    out.push(if has_boundary {
-                        wrap_segment_infix(infix_node)
-                    } else {
-                        infix_node
-                    });
-                }
-                debug_assert!(p.cursor.pos() > round_start);
+                p.cursor.skip_ws();
+                Ok(())
+            })();
+
+            if let Err(err) = res {
+                p.items_buf.truncate(base);
+                return Err(err);
             }
 
-            p.cursor.skip_ws();
-            Ok(out)
+            Ok(base)
         })
     }
 
@@ -314,85 +330,83 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
     fn parse_infix_tail(
         &mut self,
         list_kind: MathListKind,
-        leading: Vec<ParsedNode>,
+        leading_base: usize,
         content_start: usize,
         name: &'src str,
         args_spec: &'static [crate::knowledge::ArgSpec],
-    ) -> PResult<ParsedNode> {
+    ) -> PResult<NodeId> {
+        let left_span = self.items_span(&self.items_buf[leading_base..], content_start);
+        let left = self.fold_items_from(ContentMode::Math, leading_base, left_span);
+
         self.cursor.bump(); // consume infix control sequence
 
-        let cmd_args = if args_spec.is_empty() {
+        let args = if args_spec.is_empty() {
             Vec::new()
         } else {
             self.parse_argument_slots(args_spec, "infix command argument", false)
                 .map_err(super::command::downgrade_inner_arg_abort)?
         };
 
-        let mut right_items = Vec::new();
-        loop {
-            let before_ws = self.cursor.pos();
-            self.cursor.skip_ws();
+        let right_base = self.items_buf.len();
+        let res: PResult<()> = (|| {
+            loop {
+                let before_ws = self.cursor.pos();
+                self.cursor.skip_ws();
 
-            if is_math_hard_stop(self.cursor.peek(), self.math_stop())
-                || self.is_math_boundary(list_kind, false).is_some()
-            {
-                self.cursor.set_pos(before_ws);
-                break;
-            }
-
-            if let Some(Token::ControlSeq(second_name)) = self.cursor.peek()
-                && self.is_math_infix_command(second_name)
-            {
-                let err_span = self.cursor.peek_span();
-                return self.fail_err(
-                    diagnostics::ambiguous_infix(second_name, err_span),
-                    RecoveryHint::Skip,
-                );
-            }
-
-            let cp = self.checkpoint();
-            match self.parse_math_item() {
-                Ok(item) => right_items.push(item),
-                Err(abort) if abort.hint == RecoveryHint::MissingScriptContent => {
-                    let recovered = self.recover_item(cp, abort.hint, ContentMode::Math)?;
-                    right_items.push(recovered);
+                if is_math_hard_stop(self.cursor.peek(), self.math_stop())
+                    || self.is_math_boundary(list_kind, false).is_some()
+                {
+                    self.cursor.set_pos(before_ws);
+                    break;
                 }
-                Err(abort) => return Err(abort),
+
+                if let Some(Token::ControlSeq(second_name)) = self.cursor.peek()
+                    && self.is_math_infix_command(second_name)
+                {
+                    let err_span = self.cursor.peek_span();
+                    return self.fail_err(
+                        diagnostics::ambiguous_infix(second_name, err_span),
+                        RecoveryHint::Skip,
+                    );
+                }
+
+                let cp = self.checkpoint();
+                match self.parse_math_item() {
+                    Ok(item) => self.items_buf.push(item),
+                    Err(abort) if abort.hint == RecoveryHint::MissingScriptContent => {
+                        let recovered = self.recover_item(cp, abort.hint, ContentMode::Math)?;
+                        self.items_buf.push(recovered);
+                    }
+                    Err(abort) => return Err(abort),
+                }
             }
+            Ok(())
+        })();
+
+        if let Err(err) = res {
+            self.items_buf.truncate(right_base);
+            return Err(err);
         }
 
         let content_end = self.cursor.prev_end_byte();
-        let left_span = tree::items_span(&leading, content_start);
-        let left = tree::fold_items(ContentMode::Math, leading, left_span);
-        let right_span = tree::items_span(&right_items, content_end);
-        let right = tree::fold_items(ContentMode::Math, right_items, right_span);
+        let right_span = self.items_span(&self.items_buf[right_base..], content_end);
+        let right = self.fold_items_from(ContentMode::Math, right_base, right_span);
 
-        let (args, args_kids) = tree::decompose_args(cmd_args);
-        let (left_node, left_tree) = left.into_span_tree();
-        let (right_node, right_tree) = right.into_span_tree();
-
-        let infix_span = Span::new(left_tree.span.start, right_tree.span.end);
-        // Infix span subtree order is [left, args..., right].
-        let mut span_kids = Vec::with_capacity(args_kids.len() + 2);
-        span_kids.push(left_tree);
-        span_kids.extend(args_kids);
-        span_kids.push(right_tree);
-
-        Ok(ParsedNode::with_kids(
-            SyntaxNode::Infix {
-                name: name.to_owned(),
-                args,
-                left: Box::new(left_node),
-                right: Box::new(right_node),
+        let infix_span = Span::new(left_span.start, right_span.end);
+        Ok(self.alloc_node(
+            Node::Infix {
+                name: AstStr::from(name),
+                args: ThinArgs::from_vec(args),
+                left,
+                right,
             },
             infix_span,
-            span_kids,
         ))
     }
 
     /// Parse a single math item (base atom plus any attached `_`, `^`, and prime
     /// runs).
-    pub(super) fn parse_math_item(&mut self) -> PResult<ParsedNode> {
+    pub(super) fn parse_math_item(&mut self) -> PResult<NodeId> {
         self.cursor.skip_ws();
         let item_start_pos = self.cursor.pos();
         let item_start_byte = self.cursor.byte_pos();
@@ -401,7 +415,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             self.cursor.peek(),
             Some(Token::Superscript | Token::Subscript | Token::Prime(_))
         ) {
-            empty_script_base(item_start_byte)
+            self.empty_script_base(item_start_byte)
         } else {
             self.parse_math_atom()?
         };
@@ -409,7 +423,8 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         // Separators and declarative commands do not produce a math atom;
         // following scripts start with an empty base instead of attaching to
         // them.
-        if is_cell_separator(&base.node) || matches!(base.node, SyntaxNode::Declarative { .. }) {
+        let base_node = self.ast.node(base);
+        if is_cell_separator(base_node) || matches!(base_node, Node::Declarative { .. }) {
             return Ok(base);
         }
 
@@ -434,13 +449,9 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
     /// Kept out-of-line from [`Self::parse_math_item`] so recursive descent
     /// through nested atoms does not carry script-loop locals on the stack.
     #[inline(never)]
-    fn parse_math_item_scripts(
-        &mut self,
-        base: ParsedNode,
-        item_start_pos: usize,
-    ) -> PResult<ParsedNode> {
+    fn parse_math_item_scripts(&mut self, base: NodeId, item_start_pos: usize) -> PResult<NodeId> {
         let mut sup_state: Option<SupState> = None;
-        let mut subscript: Option<ParsedNode> = None;
+        let mut subscript: Option<NodeId> = None;
 
         while let Some((
             marker_pos,
@@ -457,19 +468,15 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                     let script_span = self.cursor.span_of_range(marker_pos..self.cursor.pos());
                     match sup_state.take() {
                         None => {
-                            sup_state = Some(SupState::Explicit(ParsedNode {
-                                span: script_span,
-                                ..operand
-                            }));
+                            self.set_span(operand, script_span);
+                            sup_state = Some(SupState::Explicit(operand));
                         }
                         Some(SupState::Prime {
-                            node: existing,
+                            count,
+                            span: existing_span,
                             token_range,
                         }) => {
-                            let merged_span = Span::new(existing.span.start, script_span.end);
-                            let SyntaxNode::Prime { count } = existing.node else {
-                                unreachable!("prime script state must contain a prime run");
-                            };
+                            let merged_span = Span::new(existing_span.start, script_span.end);
                             // Mixed superscripts serialize with explicit `\prime` commands
                             // (e.g. `f'^2` -> `f ^ { \prime 2 }`, see `ARCHITECTURE.md`).
                             // Emit individual `Command("prime")` nodes instead of `Prime` so
@@ -479,42 +486,40 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                                 .lookup_command("prime", ContentMode::Math)
                                 .is_some();
                             let mut children = Vec::with_capacity(count + 1);
-                            let mut span_kids = Vec::with_capacity(count + 1);
-                            let tokens = self.cursor.tokens_slice();
-                            let spans = self.cursor.spans_slice();
-                            for (&tok, &tok_span) in
-                                tokens[token_range.clone()].iter().zip(&spans[token_range])
-                            {
+                            let range_start = token_range.start;
+                            let range_end = token_range.end;
+                            for idx in range_start..range_end {
+                                let tok = self.cursor.tokens_slice()[idx];
                                 if matches!(tok, Token::Prime(_)) {
-                                    for (rel_offset, ch) in
-                                        self.src[tok_span.start..tok_span.end].char_indices()
-                                    {
-                                        let start = tok_span.start + rel_offset;
-                                        let end = start + ch.len_utf8();
-                                        children.push(SyntaxNode::Command {
-                                            name: "prime".to_owned(),
-                                            args: Vec::new(),
-                                            known: prime_known,
-                                        });
-                                        span_kids.push(SpanTree {
-                                            span: Span::new(start, end),
-                                            kids: Vec::new(),
-                                        });
+                                    let tok_span = self.cursor.spans_slice()[idx];
+                                    let mut rel = 0usize;
+                                    let slice = &self.src[tok_span.start..tok_span.end];
+                                    for ch in slice.chars() {
+                                        let len = ch.len_utf8();
+                                        let start = tok_span.start + rel;
+                                        let end = start + len;
+                                        rel += len;
+                                        let cmd = self.alloc_leaf(
+                                            Node::Command {
+                                                name: AstStr::from("prime"),
+                                                args: Vec::new(),
+                                                known: prime_known,
+                                            },
+                                            Span::new(start, end),
+                                        );
+                                        children.push(cmd);
                                     }
                                 }
                             }
                             debug_assert_eq!(children.len(), count);
-                            let (operand_node, operand_tree) = operand.into_span_tree();
-                            children.push(operand_node);
-                            span_kids.push(operand_tree);
-                            let merged = ParsedNode::with_kids(
-                                SyntaxNode::Group {
+                            children.push(operand);
+                            let merged = self.alloc_node(
+                                Node::Group {
                                     mode: ContentMode::Math,
                                     kind: GroupKind::Implicit,
                                     children,
                                 },
                                 merged_span,
-                                span_kids,
                             );
                             sup_state = Some(SupState::Mixed(merged));
                         }
@@ -533,7 +538,6 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                     self.cursor.bump();
                     let tracked = self.parse_script_operand(false)?;
                     let span = self.cursor.span_of_range(marker_pos..self.cursor.pos());
-                    let tracked = ParsedNode { span, ..tracked };
                     if subscript.is_some() {
                         return self.fail_err(
                             diagnostics::duplicate_script(
@@ -543,6 +547,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                             RecoveryHint::Skip,
                         );
                     }
+                    self.set_span(tracked, span);
                     subscript = Some(tracked);
                 }
                 Token::Prime(first_count) => {
@@ -557,11 +562,11 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                     }
                     let token_range = marker_pos..self.cursor.pos();
                     let prime_span = self.cursor.span_of_range(token_range.clone());
-                    let tracked = ParsedNode::leaf(SyntaxNode::Prime { count }, prime_span);
                     match sup_state.take() {
                         None => {
                             sup_state = Some(SupState::Prime {
-                                node: tracked,
+                                count,
+                                span: prime_span,
                                 token_range,
                             });
                         }
@@ -583,7 +588,8 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         }
 
         let superscript = sup_state.map(|state| match state {
-            SupState::Prime { node, .. } | SupState::Explicit(node) | SupState::Mixed(node) => node,
+            SupState::Prime { count, span, .. } => self.alloc_leaf(Node::Prime { count }, span),
+            SupState::Explicit(node) | SupState::Mixed(node) => node,
         });
 
         if subscript.is_none() && superscript.is_none() {
@@ -591,12 +597,12 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         }
 
         let span = self.cursor.span_of_range(item_start_pos..self.cursor.pos());
-        Ok(fold_scripted(base, subscript, superscript, span))
+        Ok(self.fold_scripted(base, subscript, superscript, span))
     }
 
     /// Parse the operand of a `^` or `_` marker, emitting `MissingScriptContent`
     /// before entering the atom parser when positioned at an operand boundary.
-    fn parse_script_operand(&mut self, is_superscript: bool) -> PResult<ParsedNode> {
+    fn parse_script_operand(&mut self, is_superscript: bool) -> PResult<NodeId> {
         self.cursor.skip_ws();
         let next = self.cursor.peek();
         if is_script_operand_boundary(next) {
@@ -613,15 +619,15 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
     ///
     /// Hot-path ordinary math characters are dispatched first in a single
     /// `match` with no lookahead backtracking or hash lookups.
-    pub(super) fn parse_math_atom(&mut self) -> PResult<ParsedNode> {
+    pub(super) fn parse_math_atom(&mut self) -> PResult<NodeId> {
         if let Some((ch, span)) = self.cursor.eat_map(token_as_literal_char) {
-            return Ok(ParsedNode::leaf(SyntaxNode::Char(ch), span));
+            return Ok(self.alloc_leaf(Node::Char(ch), span));
         }
         if let Some(span) = self.cursor.eat(Token::Alignment) {
-            return Ok(ParsedNode::leaf(SyntaxNode::AlignmentTab, span));
+            return Ok(self.alloc_leaf(Node::AlignmentTab, span));
         }
         if let Some(span) = self.cursor.eat(Token::ActiveChar) {
-            return Ok(ParsedNode::leaf(SyntaxNode::ActiveSpace, span));
+            return Ok(self.alloc_leaf(Node::ActiveSpace, span));
         }
         match self.cursor.peek() {
             Some(Token::LBrace) => self.parse_braced_group(ContentMode::Math),
@@ -649,15 +655,15 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
     /// parser. A leading `^`/`_` is parsed as an empty-base scripted atom, and
     /// a leading quote consumes only that single `Prime` token wrapped as an
     /// empty-base superscript.
-    pub(super) fn parse_math_atom_argument(&mut self) -> PResult<ParsedNode> {
+    pub(super) fn parse_math_atom_argument(&mut self) -> PResult<NodeId> {
         self.cursor.skip_ws();
         if let Some((count, span)) = self.cursor.eat_map(|tok| match tok {
             Token::Prime(count) => Some(count),
             _ => None,
         }) {
-            let prime = ParsedNode::leaf(SyntaxNode::Prime { count }, span);
-            let base = empty_script_base(span.start);
-            return Ok(fold_scripted(base, None, Some(prime), span));
+            let prime = self.alloc_leaf(Node::Prime { count }, span);
+            let base = self.empty_script_base(span.start);
+            return Ok(self.fold_scripted(base, None, Some(prime), span));
         }
         match self.cursor.peek() {
             None => {

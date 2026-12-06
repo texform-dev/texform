@@ -32,7 +32,7 @@ pub struct Args {
 /// How a formula becomes the document whose serialization is split into fragments.
 enum Pipeline {
     Parse { parser: Parser, config: ParseConfig },
-    Normalize(Normalizer),
+    Normalize(Box<Normalizer>),
 }
 
 impl Pipeline {
@@ -42,7 +42,7 @@ impl Pipeline {
             Some(profile) => {
                 let overrides = read_config::<NormalizeConfigInput>(config)?;
                 let normalizer = Normalizer::build(profile, packages, overrides)?;
-                Ok(Self::Normalize(normalizer))
+                Ok(Self::Normalize(Box::new(normalizer)))
             }
             None => {
                 let overrides = read_config::<ParseConfigInput>(config)?;
@@ -61,7 +61,8 @@ impl Pipeline {
             Self::Parse { parser, config } => {
                 Ok(parser.parse_with(latex, config).try_into_document()?.0)
             }
-            Self::Normalize(Normalizer { engine, config }) => {
+            Self::Normalize(normalizer) => {
+                let Normalizer { engine, config } = normalizer.as_ref();
                 let (mut document, _) = engine
                     .parser()
                     .parse_with(latex, &config.parse)

@@ -629,29 +629,26 @@ mod behavior {
 
     #[test]
     fn span_mapping_aligns_paths_to_node_ids() {
-        use texform_interface::syntax_node::{ContentMode as M, SyntaxNode};
+        use crate::parse::{ParseConfig, ParseContext};
 
-        let leaf = |start: usize, end: usize| SpanTree {
-            span: Span::new(start, end),
-            kids: Vec::new(),
-        };
-
-        let syntax = SyntaxNode::Root {
-            mode: M::Math,
-            children: vec![SyntaxNode::Char('a'), SyntaxNode::Char('b')],
-        };
-        let span_tree = SpanTree {
-            span: Span::new(0, 2),
-            kids: vec![leaf(0, 1), leaf(1, 2)],
-        };
-
-        let doc = Document::from_syntax_with_spans(&KnowledgeBase::default(), &syntax, &span_tree);
+        let (doc, _) = ParseContext::shared()
+            .parse("ab", &ParseConfig::default())
+            .try_into_document()
+            .unwrap();
         let mut kids = doc.root().children();
         let a = kids.next().unwrap();
         let b = kids.next().unwrap();
         assert_eq!(a.span(), Some(Span::new(0, 1)));
         assert_eq!(b.span(), Some(Span::new(1, 2)));
         assert_eq!(doc.root().span(), Some(Span::new(0, 2)));
+        assert_eq!(
+            doc.node_spans(),
+            vec![
+                ("root".to_string(), Span::new(0, 2)),
+                ("root.child.0".to_string(), Span::new(0, 1)),
+                ("root.child.1".to_string(), Span::new(1, 2)),
+            ]
+        );
     }
 
     #[test]

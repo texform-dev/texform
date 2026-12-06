@@ -1,7 +1,7 @@
 //! Pure cursor/slice scalar argument parsers, lightweight token serialization
 //! (without `SourceMap`), and [`validate_scalar_argument`].
 
-use texform_interface::syntax_node::{ArgumentValue, ContentMode, Delimiter};
+use texform_interface::syntax_node::{ContentMode, Delimiter};
 
 use crate::column_parser::parse_column_template;
 use crate::dimension::is_valid_dimension_unit;
@@ -751,7 +751,7 @@ pub(crate) fn validate_scalar_argument(
         spans.push(Span::new(range.start, range.end));
     }
 
-    if matches!(argument.kind, Form::Until { .. }) {
+    if matches!(argument.kind, Form::Until(_)) {
         tokens.push(Token::RBrace);
         spans.push(Span::point(raw.len()));
     }
@@ -763,19 +763,19 @@ pub(crate) fn validate_scalar_argument(
     let mut parser = TokenParser::new(cursor, raw, ctx, &config);
 
     let parsed = match parser.parse_single_argument(spec, "command argument") {
-        Ok(arg) if parser.cursor.is_at_end() => arg.slot,
+        Ok(arg) if parser.cursor.is_at_end() => arg,
         _ => None,
     };
 
     match parsed.map(|arg| arg.value) {
         Some(
-            ArgumentValue::CSName(value)
-            | ArgumentValue::ControlSequence(value)
-            | ArgumentValue::Dimension(value)
-            | ArgumentValue::Integer(value)
-            | ArgumentValue::Real(value)
-            | ArgumentValue::KeyVal(value)
-            | ArgumentValue::Column(value),
+            crate::ast::ArgumentValue::CSName(value)
+            | crate::ast::ArgumentValue::ControlSequence(value)
+            | crate::ast::ArgumentValue::Dimension(value)
+            | crate::ast::ArgumentValue::Integer(value)
+            | crate::ast::ArgumentValue::Real(value)
+            | crate::ast::ArgumentValue::KeyVal(value)
+            | crate::ast::ArgumentValue::Column(value),
         ) if value == *raw => Ok(()),
         _ => Err("the argument parser does not read this value back from its slot"),
     }

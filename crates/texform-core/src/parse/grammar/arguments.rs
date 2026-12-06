@@ -8,25 +8,35 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use texform_interface::syntax_node::{
-    Argument, ArgumentKind, ArgumentValue, ContentMode, Delimiter, SyntaxNode,
-};
+use texform_interface::syntax_node::{self, ContentMode};
 
 use crate::argument_delimiters::{ContentBoundary, enclosing_braces};
+use crate::ast::{
+    Argument, ArgumentKind, ArgumentSlot, ArgumentValue, AstStr, Delimiter, Node, NodeId,
+};
 use crate::knowledge::{ArgForm, ArgSpec, DelimiterToken, ValueKind};
 use crate::lexer::Token;
 use crate::parse::cursor::{BalancedScanError, DelimitedRange};
 use crate::parse::diagnostics;
 use crate::parse::parser::{PResult, ParseAbort, RecoveryHint, TokenParser};
 use crate::parse::result::Span;
-use crate::parse::tree::{self, ParsedNode, TrackedArgSlot};
 
 use super::math::MathListKind;
 use super::scalar;
 
+/// Convert a syntax-level delimiter into an AST delimiter.
+#[inline]
+fn ast_delimiter(delim: syntax_node::Delimiter) -> Delimiter {
+    match delim {
+        syntax_node::Delimiter::None => Delimiter::None,
+        syntax_node::Delimiter::Char(ch) => Delimiter::Char(ch),
+        syntax_node::Delimiter::Control(name) => Delimiter::Control(AstStr::from(name)),
+    }
+}
+
 /// Wrap a parsed content node in the [`ArgumentValue`] matching `kind`.
 #[inline]
-fn content_value_for_kind(kind: ValueKind, node: SyntaxNode) -> ArgumentValue {
+fn content_value_for_kind(kind: ValueKind, node: NodeId) -> ArgumentValue {
     match kind {
         ValueKind::Content {
             mode: ContentMode::Math,
@@ -74,13 +84,13 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         args: &'static [ArgSpec],
         context_label: &'static str,
         allow_row_break_opt_space: bool,
-    ) -> PResult<Vec<TrackedArgSlot>> {
+    ) -> PResult<Vec<ArgumentSlot>> {
         if args.is_empty() {
             return Ok(Vec::new());
         }
 
         self.with_recursion(|p| {
-            let mut slots = Vec::with_capacity(args.len());
+            let mut slots = p.ast.take_arg_vec(args.len());
 
             for spec in args {
                 if !spec.no_leading_space {
@@ -97,7 +107,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                 }
 
                 let mut slot = p.parse_single_argument(spec, context_label)?;
-                if let Some(argument) = slot.slot.as_mut() {
+                if let Some(argument) = slot.as_mut() {
                     argument.no_leading_space = spec.no_leading_space;
                 }
                 slots.push(slot);
@@ -112,17 +122,17 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         &mut self,
         spec: &'static ArgSpec,
         context_label: &'static str,
-    ) -> PResult<TrackedArgSlot> {
+    ) -> PResult<ArgumentSlot> {
         let arg_start_byte = self.cursor.byte_pos();
 
         match &spec.form {
             ArgForm::Standard => self.parse_standard_argument(spec, context_label, arg_start_byte),
             ArgForm::Star => {
                 let present = self.cursor.eat(Token::Star).is_some();
-                Ok(TrackedArgSlot::untracked(Some(Argument::from_value(
+                Ok(Some(Argument::from_value(
                     ArgumentKind::Star,
                     ArgumentValue::Boolean(present),
-                ))))
+                )))
             }
             ArgForm::Group => self.parse_group_argument(spec, context_label, arg_start_byte),
             ArgForm::Until { close } => {
@@ -142,7 +152,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         spec: &'static ArgSpec,
         context_label: &'static str,
         arg_start_byte: usize,
-    ) -> PResult<TrackedArgSlot> {
+    ) -> PResult<ArgumentSlot> {
         match spec.kind {
             ValueKind::Content { .. } | ValueKind::OperatorName => {
                 self.parse_standard_content_argument(spec, context_label, arg_start_byte)
@@ -158,52 +168,58 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         spec: &'static ArgSpec,
         context_label: &'static str,
         arg_start_byte: usize,
-    ) -> PResult<TrackedArgSlot> {
+    ) -> PResult<ArgumentSlot> {
         let mode = spec
             .kind
             .content_mode()
             .expect("content-like value kind should have a content mode");
         if spec.required {
             if self.cursor.peek() == Some(Token::LBrace) {
+                // Fast path for the overwhelmingly common single-character
+                // braced math argument (e.g. `\mathbf{x}`, `\mathrm{d}`, `\frac{1}{2}`):
+                // avoids context-stack push/pop, sub-window creation, and recursive
+                // math-content dispatch while matching spans and recursion limits.
+                if mode == ContentMode::Math
+                    && self.can_descend_recursion()
+                    && let Some((ch, char_span, _group_span)) = self.try_eat_braced_math_char()
+                {
+                    let node = self.alloc_leaf(Node::Char(ch), char_span);
+                    return Ok(Some(Argument::from_value(
+                        ArgumentKind::Mandatory,
+                        content_value_for_kind(spec.kind, node),
+                    )));
+                }
                 let range =
                     self.with_context(context_label, arg_start_byte, |p| p.scan_braced_arg(true))?;
                 let surface = range.full_span();
-                let parsed = self.parse_content_subwindow(
+                let node = self.parse_content_subwindow(
                     mode,
                     range.inner,
                     range.open_span.end,
                     surface,
                     context_label,
                 )?;
-                let (node, span_tree) = parsed.into_span_tree();
-                Ok(TrackedArgSlot::with_content(
-                    Some(Argument::from_value(
-                        ArgumentKind::Mandatory,
-                        content_value_for_kind(spec.kind, node),
-                    )),
-                    span_tree,
-                ))
+                Ok(Some(Argument::from_value(
+                    ArgumentKind::Mandatory,
+                    content_value_for_kind(spec.kind, node),
+                )))
             } else {
                 // Shorthand unbraced single-item mandatory argument (e.g. `\frac 1 2`).
                 // Charge a recursion step here so unbraced nesting (`\frac 1 \frac 1 ...`)
                 // shares the same recursion budget as braced nesting (`\frac{1}{...}`).
-                let parsed = self.with_recursion(|p| {
+                let node = self.with_recursion(|p| {
                     p.with_context(context_label, arg_start_byte, |p| match mode {
                         ContentMode::Math => p.parse_math_atom_argument(),
                         ContentMode::Text => p.parse_text_argument_item(),
                     })
                 })?;
-                let (node, span_tree) = parsed.into_span_tree();
-                Ok(TrackedArgSlot::with_content(
-                    Some(Argument::from_value(
-                        ArgumentKind::Mandatory,
-                        content_value_for_kind(spec.kind, node),
-                    )),
-                    span_tree,
-                ))
+                Ok(Some(Argument::from_value(
+                    ArgumentKind::Mandatory,
+                    content_value_for_kind(spec.kind, node),
+                )))
             }
         } else if self.cursor.peek() != Some(Token::LBracket) {
-            Ok(TrackedArgSlot::untracked(None))
+            Ok(None)
         } else {
             let range = self.with_context(context_label, arg_start_byte, |p| {
                 p.scan_bracketed_arg(false)
@@ -219,16 +235,12 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                 None,
                 Token::RBracket,
             );
-            let parsed =
+            let node =
                 self.parse_content_subwindow(mode, inner, fallback_eoi, surface, context_label)?;
-            let (node, span_tree) = parsed.into_span_tree();
-            Ok(TrackedArgSlot::with_content(
-                Some(Argument::from_value(
-                    ArgumentKind::Optional,
-                    content_value_for_kind(spec.kind, node),
-                )),
-                span_tree,
-            ))
+            Ok(Some(Argument::from_value(
+                ArgumentKind::Optional,
+                content_value_for_kind(spec.kind, node),
+            )))
         }
     }
 
@@ -238,7 +250,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         spec: &'static ArgSpec,
         context_label: &'static str,
         arg_start_byte: usize,
-    ) -> PResult<TrackedArgSlot> {
+    ) -> PResult<ArgumentSlot> {
         match spec.kind {
             ValueKind::Content { .. } | ValueKind::OperatorName => {
                 unreachable!("content kinds handled by parse_standard_content_argument")
@@ -250,12 +262,12 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                 Delimiter::None,
                 "delimiter",
                 |p| {
-                    scalar::parse_delimiter_cursor(p.ctx, &mut p.cursor).ok_or_else(|| {
-                        scalar::ScalarError {
+                    scalar::parse_delimiter_cursor(p.ctx, &mut p.cursor)
+                        .map(ast_delimiter)
+                        .ok_or_else(|| scalar::ScalarError {
                             message: "invalid delimiter argument",
                             span: p.cursor.peek_span(),
-                        }
-                    })
+                        })
                 },
                 ArgumentValue::Delimiter,
             ),
@@ -266,7 +278,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                 String::new(),
                 "dimension",
                 |p| scalar::parse_dimension_cursor(&mut p.cursor),
-                ArgumentValue::Dimension,
+                |v| ArgumentValue::Dimension(AstStr::from(v)),
             ),
             ValueKind::Integer => self.parse_inline_or_bracketed_scalar(
                 spec,
@@ -275,7 +287,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                 String::new(),
                 "integer",
                 |p| scalar::parse_integer_cursor(&mut p.cursor),
-                ArgumentValue::Integer,
+                |v| ArgumentValue::Integer(AstStr::from(v)),
             ),
             ValueKind::Real => self.parse_inline_or_bracketed_scalar(
                 spec,
@@ -284,7 +296,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                 String::new(),
                 "real number",
                 |p| scalar::parse_real_cursor(&mut p.cursor),
-                ArgumentValue::Real,
+                |v| ArgumentValue::Real(AstStr::from(v)),
             ),
             ValueKind::ControlSequence => self.parse_inline_or_bracketed_scalar(
                 spec,
@@ -293,14 +305,14 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                 String::new(),
                 "control sequence",
                 |p| scalar::parse_control_sequence_cursor(&mut p.cursor),
-                ArgumentValue::ControlSequence,
+                |v| ArgumentValue::ControlSequence(AstStr::from(v)),
             ),
             ValueKind::KeyVal => self.parse_braced_or_bracketed_scalar(
                 spec,
                 context_label,
                 arg_start_byte,
                 "expected keyval argument",
-                |slice| scalar::parse_keyval_slice(slice, spec.nullable),
+                |slice| scalar::parse_keyval_slice(slice, spec.nullable).map(AstStr::from),
                 ArgumentValue::KeyVal,
             ),
             ValueKind::Column => self.parse_braced_or_bracketed_scalar(
@@ -308,7 +320,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                 context_label,
                 arg_start_byte,
                 "expected column argument",
-                scalar::parse_column_slice,
+                |slice| scalar::parse_column_slice(slice).map(AstStr::from),
                 ArgumentValue::Column,
             ),
             ValueKind::CSName => {
@@ -324,7 +336,10 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                             range,
                             ArgumentKind::Mandatory,
                             context_label,
-                            |slice| scalar::parse_cs_name_slice(slice, spec.nullable, false),
+                            |slice| {
+                                scalar::parse_cs_name_slice(slice, spec.nullable, false)
+                                    .map(AstStr::from)
+                            },
                             ArgumentValue::CSName,
                         )
                     } else {
@@ -347,13 +362,13 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                                     )
                                 })
                         })?;
-                        Ok(TrackedArgSlot::untracked(Some(Argument::from_value(
+                        Ok(Some(Argument::from_value(
                             ArgumentKind::Mandatory,
-                            ArgumentValue::CSName(value),
-                        ))))
+                            ArgumentValue::CSName(AstStr::from(value)),
+                        )))
                     }
                 } else if self.cursor.peek() != Some(Token::LBracket) {
-                    Ok(TrackedArgSlot::untracked(None))
+                    Ok(None)
                 } else {
                     let range = self.with_context(context_label, arg_start_byte, |p| {
                         p.scan_bracketed_arg(false)
@@ -362,7 +377,10 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                         range,
                         ArgumentKind::Optional,
                         context_label,
-                        |slice| scalar::parse_cs_name_slice(slice, spec.nullable, true),
+                        |slice| {
+                            scalar::parse_cs_name_slice(slice, spec.nullable, true)
+                                .map(AstStr::from)
+                        },
                         ArgumentValue::CSName,
                     )
                 }
@@ -381,22 +399,20 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         expected_label: &'static str,
         parse_inner: impl Fn(&mut Self) -> Result<T, scalar::ScalarError>,
         wrap: fn(T) -> ArgumentValue,
-    ) -> PResult<TrackedArgSlot> {
+    ) -> PResult<ArgumentSlot> {
         if spec.required {
             let value = self.with_context(context_label, arg_start_byte, |p| {
                 p.parse_maybe_braced_scalar(spec.nullable, empty_value, parse_inner, expected_label)
             })?;
-            Ok(TrackedArgSlot::untracked(Some(Argument::from_value(
+            Ok(Some(Argument::from_value(
                 ArgumentKind::Mandatory,
                 wrap(value),
-            ))))
+            )))
         } else {
             let value = self.try_parse_optional_bracketed_scalar(spec.nullable, empty_value, |p| {
                 parse_inner(p).ok()
             });
-            Ok(TrackedArgSlot::untracked(value.map(|v| {
-                Argument::from_value(ArgumentKind::Optional, wrap(v))
-            })))
+            Ok(value.map(|v| Argument::from_value(ArgumentKind::Optional, wrap(v))))
         }
     }
 
@@ -408,7 +424,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         missing_required_msg: &'static str,
         parse_slice: impl FnOnce(&[Token<'_>]) -> Result<T, E>,
         wrap: fn(T) -> ArgumentValue,
-    ) -> PResult<TrackedArgSlot> {
+    ) -> PResult<ArgumentSlot> {
         let (range, arg_kind) = if spec.required {
             let range = self.with_context(context_label, arg_start_byte, |p| {
                 if p.cursor.peek() != Some(Token::LBrace) {
@@ -422,7 +438,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             })?;
             (range, ArgumentKind::Mandatory)
         } else if self.cursor.peek() != Some(Token::LBracket) {
-            return Ok(TrackedArgSlot::untracked(None));
+            return Ok(None);
         } else {
             let range = self.with_context(context_label, arg_start_byte, |p| {
                 p.scan_bracketed_arg(false)
@@ -439,7 +455,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         context_label: &'static str,
         parse_slice: impl FnOnce(&[Token<'_>]) -> Result<T, E>,
         wrap: fn(T) -> ArgumentValue,
-    ) -> PResult<TrackedArgSlot> {
+    ) -> PResult<ArgumentSlot> {
         let surface = range.full_span();
         let value = self.with_context_span(context_label, surface, |p| {
             let slice = &p.cursor.tokens_slice()[range.inner];
@@ -450,10 +466,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                 )
             })
         })?;
-        Ok(TrackedArgSlot::untracked(Some(Argument::from_value(
-            arg_kind,
-            wrap(value),
-        ))))
+        Ok(Some(Argument::from_value(arg_kind, wrap(value))))
     }
 
     fn parse_group_argument(
@@ -461,7 +474,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         spec: &'static ArgSpec,
         context_label: &'static str,
         arg_start_byte: usize,
-    ) -> PResult<TrackedArgSlot> {
+    ) -> PResult<ArgumentSlot> {
         if self.cursor.peek() != Some(Token::LBrace) {
             if spec.required {
                 return self.with_context(context_label, arg_start_byte, |p| {
@@ -475,7 +488,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                     )
                 });
             }
-            return Ok(TrackedArgSlot::untracked(None));
+            return Ok(None);
         }
 
         let range = self.with_context(context_label, arg_start_byte, |p| {
@@ -484,21 +497,17 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         let surface = range.full_span();
 
         if let Some(mode) = spec.kind.content_mode() {
-            let parsed = self.parse_content_subwindow(
+            let node = self.parse_content_subwindow(
                 mode,
                 range.inner,
                 range.open_span.end,
                 surface,
                 context_label,
             )?;
-            let (node, span_tree) = parsed.into_span_tree();
-            return Ok(TrackedArgSlot::with_content(
-                Some(Argument::from_value(
-                    ArgumentKind::Group,
-                    content_value_for_kind(spec.kind, node),
-                )),
-                span_tree,
-            ));
+            return Ok(Some(Argument::from_value(
+                ArgumentKind::Group,
+                content_value_for_kind(spec.kind, node),
+            )));
         }
 
         let value = self.parse_delimited_scalar_value(
@@ -509,10 +518,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             surface,
             context_label,
         )?;
-        Ok(TrackedArgSlot::untracked(Some(Argument::from_value(
-            ArgumentKind::Group,
-            value,
-        ))))
+        Ok(Some(Argument::from_value(ArgumentKind::Group, value)))
     }
 
     fn parse_until_argument(
@@ -521,7 +527,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         close: &'static DelimiterToken,
         context_label: &'static str,
         arg_start_byte: usize,
-    ) -> PResult<TrackedArgSlot> {
+    ) -> PResult<ArgumentSlot> {
         let (mut inner, surface, mut fallback_eoi) =
             self.with_context(context_label, arg_start_byte, |p| p.scan_until_arg(close))?;
 
@@ -540,20 +546,15 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             inner = abs_start..abs_end;
         }
 
-        let arg_kind = ArgumentKind::Until {
-            close: scalar::syntax_delimiter(close),
-        };
+        let arg_kind =
+            ArgumentKind::Until(Box::new(ast_delimiter(scalar::syntax_delimiter(close))));
         if let Some(mode) = spec.kind.content_mode() {
-            let parsed =
+            let node =
                 self.parse_content_subwindow(mode, inner, fallback_eoi, surface, context_label)?;
-            let (node, span_tree) = parsed.into_span_tree();
-            return Ok(TrackedArgSlot::with_content(
-                Some(Argument::from_value(
-                    arg_kind,
-                    content_value_for_kind(spec.kind, node),
-                )),
-                span_tree,
-            ));
+            return Ok(Some(Argument::from_value(
+                arg_kind,
+                content_value_for_kind(spec.kind, node),
+            )));
         }
 
         let value = self.parse_delimited_scalar_value(
@@ -564,9 +565,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             surface,
             context_label,
         )?;
-        Ok(TrackedArgSlot::untracked(Some(Argument::from_value(
-            arg_kind, value,
-        ))))
+        Ok(Some(Argument::from_value(arg_kind, value)))
     }
 
     fn parse_delimited_argument(
@@ -576,7 +575,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         close: &'static DelimiterToken,
         context_label: &'static str,
         arg_start_byte: usize,
-    ) -> PResult<TrackedArgSlot> {
+    ) -> PResult<ArgumentSlot> {
         let has_open = self
             .cursor
             .peek()
@@ -594,17 +593,17 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                     )
                 });
             }
-            return Ok(TrackedArgSlot::untracked(None));
+            return Ok(None);
         }
 
         let range = self.with_context(context_label, arg_start_byte, |p| {
             p.scan_delimited_arg(open, close)
         })?;
         let surface = range.full_span();
-        let arg_kind = ArgumentKind::Delimited {
-            open: scalar::syntax_delimiter(open),
-            close: scalar::syntax_delimiter(close),
-        };
+        let arg_kind = ArgumentKind::Delimited(Box::new((
+            ast_delimiter(scalar::syntax_delimiter(open)),
+            ast_delimiter(scalar::syntax_delimiter(close)),
+        )));
 
         if let Some(mode) = spec.kind.content_mode() {
             let mut inner = range.inner;
@@ -617,16 +616,12 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                 Some(scalar::delimiter_token(open)),
                 scalar::delimiter_token(close),
             );
-            let parsed =
+            let node =
                 self.parse_content_subwindow(mode, inner, fallback_eoi, surface, context_label)?;
-            let (node, span_tree) = parsed.into_span_tree();
-            return Ok(TrackedArgSlot::with_content(
-                Some(Argument::from_value(
-                    arg_kind,
-                    content_value_for_kind(spec.kind, node),
-                )),
-                span_tree,
-            ));
+            return Ok(Some(Argument::from_value(
+                arg_kind,
+                content_value_for_kind(spec.kind, node),
+            )));
         }
 
         let value = self.parse_delimited_scalar_value(
@@ -637,9 +632,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             surface,
             context_label,
         )?;
-        Ok(TrackedArgSlot::untracked(Some(Argument::from_value(
-            arg_kind, value,
-        ))))
+        Ok(Some(Argument::from_value(arg_kind, value)))
     }
 
     fn parse_paired_argument(
@@ -648,7 +641,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         pairs: &'static [(DelimiterToken, DelimiterToken)],
         context_label: &'static str,
         arg_start_byte: usize,
-    ) -> PResult<TrackedArgSlot> {
+    ) -> PResult<ArgumentSlot> {
         let matched = self.cursor.peek().and_then(|next| {
             pairs
                 .iter()
@@ -665,17 +658,17 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                     )
                 });
             }
-            return Ok(TrackedArgSlot::untracked(None));
+            return Ok(None);
         };
 
         let range = self.with_context(context_label, arg_start_byte, |p| {
             p.scan_delimited_arg(open, close)
         })?;
         let surface = range.full_span();
-        let arg_kind = ArgumentKind::Paired {
-            open: scalar::syntax_delimiter(open),
-            close: scalar::syntax_delimiter(close),
-        };
+        let arg_kind = ArgumentKind::Paired(Box::new((
+            ast_delimiter(scalar::syntax_delimiter(open)),
+            ast_delimiter(scalar::syntax_delimiter(close)),
+        )));
 
         if let Some(mode) = spec.kind.content_mode() {
             let mut inner = range.inner;
@@ -688,16 +681,12 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                 Some(scalar::delimiter_token(open)),
                 scalar::delimiter_token(close),
             );
-            let parsed =
+            let node =
                 self.parse_content_subwindow(mode, inner, fallback_eoi, surface, context_label)?;
-            let (node, span_tree) = parsed.into_span_tree();
-            return Ok(TrackedArgSlot::with_content(
-                Some(Argument::from_value(
-                    arg_kind,
-                    content_value_for_kind(spec.kind, node),
-                )),
-                span_tree,
-            ));
+            return Ok(Some(Argument::from_value(
+                arg_kind,
+                content_value_for_kind(spec.kind, node),
+            )));
         }
 
         let value = self.parse_delimited_scalar_value(
@@ -708,9 +697,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             surface,
             context_label,
         )?;
-        Ok(TrackedArgSlot::untracked(Some(Argument::from_value(
-            arg_kind, value,
-        ))))
+        Ok(Some(Argument::from_value(arg_kind, value)))
     }
 
     // ------------------------------------------------------------------------
@@ -993,35 +980,35 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                     unreachable!("content arguments are parsed by parse_content_subwindow")
                 }
                 ValueKind::CSName => scalar::parse_cs_name_slice(tokens, nullable, true)
-                    .map(ArgumentValue::CSName)
+                    .map(|v| ArgumentValue::CSName(AstStr::from(v)))
                     .map_err(Cow::Borrowed),
                 ValueKind::Dimension => {
                     scalar::parse_dimension_slice(tokens, spans, fallback_eoi, nullable)
-                        .map(ArgumentValue::Dimension)
+                        .map(|v| ArgumentValue::Dimension(AstStr::from(v)))
                         .map_err(Cow::Borrowed)
                 }
                 ValueKind::Integer => {
                     scalar::parse_integer_slice(tokens, spans, fallback_eoi, nullable)
-                        .map(ArgumentValue::Integer)
+                        .map(|v| ArgumentValue::Integer(AstStr::from(v)))
                         .map_err(Cow::Borrowed)
                 }
                 ValueKind::ControlSequence => {
                     scalar::parse_control_sequence_slice(tokens, spans, fallback_eoi, nullable)
-                        .map(ArgumentValue::ControlSequence)
+                        .map(|v| ArgumentValue::ControlSequence(AstStr::from(v)))
                         .map_err(Cow::Borrowed)
                 }
                 ValueKind::Real => scalar::parse_real_slice(tokens, spans, fallback_eoi, nullable)
-                    .map(ArgumentValue::Real)
+                    .map(|v| ArgumentValue::Real(AstStr::from(v)))
                     .map_err(Cow::Borrowed),
                 ValueKind::KeyVal => scalar::parse_keyval_slice(tokens, nullable)
-                    .map(ArgumentValue::KeyVal)
+                    .map(|v| ArgumentValue::KeyVal(AstStr::from(v)))
                     .map_err(Cow::Borrowed),
                 ValueKind::Column => scalar::parse_column_slice(tokens)
-                    .map(ArgumentValue::Column)
+                    .map(|v| ArgumentValue::Column(AstStr::from(v)))
                     .map_err(Cow::Owned),
                 ValueKind::Delimiter => {
                     scalar::parse_delimiter_slice(p.ctx, tokens, spans, fallback_eoi, nullable)
-                        .map(ArgumentValue::Delimiter)
+                        .map(|d| ArgumentValue::Delimiter(ast_delimiter(d)))
                         .map_err(Cow::Borrowed)
                 }
                 ValueKind::Star => {
@@ -1048,7 +1035,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         fallback_eoi: usize,
         surface_span: Span,
         context_label: &'static str,
-    ) -> PResult<ParsedNode> {
+    ) -> PResult<NodeId> {
         let sub_tokens = &self.cursor.tokens_slice()[inner.clone()];
         let full_inner_span = self.cursor.span_of_range(inner.clone());
 
@@ -1058,19 +1045,16 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             && !sub_tokens.is_empty()
             && sub_tokens.iter().all(|tok| *tok == Token::Whitespaces)
         {
-            return Ok(ParsedNode::leaf(
-                SyntaxNode::Text(" ".to_string()),
-                full_inner_span,
-            ));
+            return Ok(self.alloc_leaf(Node::Text(AstStr::from(" ")), full_inner_span));
         }
 
         let sub = self.cursor.sub_window(inner, fallback_eoi);
 
         self.with_context_span(context_label, surface_span, |p| {
             p.with_sub_cursor(sub, |p| {
-                let items = match mode {
-                    ContentMode::Math => p.parse_math_content(MathListKind::RowBreaking)?,
-                    ContentMode::Text => p.parse_text_content()?,
+                let base = match mode {
+                    ContentMode::Math => p.parse_math_content_into(MathListKind::RowBreaking)?,
+                    ContentMode::Text => p.parse_text_content_into()?,
                 };
 
                 if !p.cursor.is_at_end() {
@@ -1085,6 +1069,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                     p.emit_diag(diag);
 
                     if p.config.abort_on_error {
+                        p.items_buf.truncate(base);
                         return Err(ParseAbort {
                             hint: RecoveryHint::Skip,
                         });
@@ -1094,39 +1079,27 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                     // enclosing command shell by folding the sub-window into an
                     // Error node when no inner items succeeded, or attaching a
                     // trailing Error node.
-                    if items.is_empty() {
+                    if p.items_buf.len() == base {
                         let span = if full_inner_span.start < full_inner_span.end {
                             full_inner_span
                         } else {
                             err_span
                         };
                         let snippet = p.slice_snippet(span);
-                        return Ok(ParsedNode::leaf(
-                            SyntaxNode::Error {
-                                message: err_message,
-                                snippet,
-                            },
-                            span,
-                        ));
+                        return Ok(p.alloc_error(err_message, snippet, span));
                     }
                     let tail_span = p.cursor.span_of_range(p.cursor.pos()..p.cursor.len());
                     let tail_snippet = p.slice_snippet(tail_span);
-                    let mut all_items = items;
-                    all_items.push(ParsedNode::leaf(
-                        SyntaxNode::Error {
-                            message: err_message,
-                            snippet: tail_snippet,
-                        },
-                        tail_span,
-                    ));
-                    return Ok(tree::fold_argument(mode, all_items, full_inner_span));
+                    let err_node = p.alloc_error(err_message, tail_snippet, tail_span);
+                    p.items_buf.push(err_node);
+                    return Ok(p.fold_argument_from(mode, base, full_inner_span));
                 }
 
                 // Cover all tokens consumed by the sub-window (including math
                 // padding whitespace) or a point span at `fallback_eoi` when
                 // empty.
                 let content_span = p.cursor.span_of_range(0..p.cursor.pos());
-                Ok(tree::fold_argument(mode, items, content_span))
+                Ok(p.fold_argument_from(mode, base, content_span))
             })
         })
     }

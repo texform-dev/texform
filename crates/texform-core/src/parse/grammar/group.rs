@@ -1,12 +1,12 @@
 //! Paired delimiter structures: explicit `{...}` groups, `\left...\right`
 //! delimited groups, and `$...$` / `\(...\)` inline math groups.
 
-use texform_interface::syntax_node::{ContentMode, Delimiter, GroupKind, SyntaxNode};
+use texform_interface::syntax_node::ContentMode;
 
+use crate::ast::{AstStr, Delimiter, GroupKind, Node, NodeId};
 use crate::lexer::Token;
 use crate::parse::diagnostics;
 use crate::parse::parser::{MathStop, PResult, ParseAbort, RecoveryHint, TokenParser};
-use crate::parse::tree::{self, ParsedNode};
 
 use super::math::MathListKind;
 
@@ -14,22 +14,42 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
     /// Parse an explicit `{...}` brace group in `mode`.
     ///
     /// Enforces `config.max_group_depth` (and delegates global recursion-depth
-    /// counting to its inner `parse_math_content` / `parse_text_content` call
+    /// counting to its inner `parse_math_content_into` / `parse_text_content_into` call
     /// so each brace level consumes one recursion step). When `max_group_depth`
     /// is exceeded, skips to the matching `}`, emits `MaxGroupDepthExceeded`,
-    /// and returns an in-place `SyntaxNode::Error` even when `abort_on_error`
+    /// and returns an in-place `Node::Error` even when `abort_on_error`
     /// is `true`.
-    pub(super) fn parse_braced_group(&mut self, mode: ContentMode) -> PResult<ParsedNode> {
+    pub(super) fn parse_braced_group(&mut self, mode: ContentMode) -> PResult<NodeId> {
         let group_start_pos = self.cursor.pos();
+        // Fast path for `{c}` in math mode (e.g. `x_{i}`, `x^{2}`, `{a}`):
+        // bypasses `with_group` / `with_recursion` / `parse_math_content_into`
+        // while preserving exact spans and depth guards.
+        if mode == ContentMode::Math
+            && self.can_descend_group_and_recursion()
+            && let Some((ch, char_span, group_span)) = self.try_eat_braced_math_char()
+        {
+            let child = self.alloc_leaf(Node::Char(ch), char_span);
+            let mut children = self.ast.take_child_vec(1);
+            children.push(child);
+            return Ok(self.alloc_node(
+                Node::Group {
+                    mode: ContentMode::Math,
+                    kind: GroupKind::Explicit,
+                    children,
+                },
+                group_span,
+            ));
+        }
         self.expect(Token::LBrace, "'{'")?;
 
         let Some(result) = self.with_group(|p| {
-            let children = match mode {
-                ContentMode::Math => p.parse_math_content(MathListKind::Plain)?,
-                ContentMode::Text => p.parse_text_content()?,
+            let base = match mode {
+                ContentMode::Math => p.parse_math_content_into(MathListKind::Plain)?,
+                ContentMode::Text => p.parse_text_content_into()?,
             };
 
             if p.cursor.eat(Token::RBrace).is_none() {
+                p.items_buf.truncate(base);
                 let err_span = p.cursor.peek_span();
                 let found = p.cursor.peek();
                 if found.is_none() {
@@ -50,15 +70,14 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             }
 
             let span = p.cursor.span_of_range(group_start_pos..p.cursor.pos());
-            let (nodes, span_kids) = tree::decompose_children(children);
-            Ok(ParsedNode::with_kids(
-                SyntaxNode::Group {
+            let children = p.take_items_from(base);
+            Ok(p.alloc_node(
+                Node::Group {
                     mode,
                     kind: GroupKind::Explicit,
-                    children: nodes,
+                    children,
                 },
                 span,
-                span_kids,
             ))
         }) else {
             self.cursor.skip_matching_rbrace();
@@ -69,10 +88,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             let message = diag.message.clone();
             self.emit_diag(diag);
             let snippet = self.slice_snippet(span);
-            return Ok(ParsedNode::leaf(
-                SyntaxNode::Error { message, snippet },
-                span,
-            ));
+            return Ok(self.alloc_error(message, snippet, span));
         };
 
         result
@@ -104,7 +120,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             Token::ControlSeq(name) => {
                 self.ctx.lookup_delimiter(name, true, ContentMode::Math)?;
                 let canonical = self.ctx.lookup_delimiter_control(name)?;
-                Delimiter::Control(canonical)
+                Delimiter::Control(AstStr::from(canonical))
             }
             _ => return None,
         };
@@ -117,7 +133,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
     /// Whitespace between `\left`/`\right` and its delimiter is allowed. All
     /// delimiter and missing-`\right` errors propagate via
     /// [`RecoveryHint::Propagate`] so enclosing constructs handle recovery.
-    pub(super) fn parse_delimited_group(&mut self) -> PResult<ParsedNode> {
+    pub(super) fn parse_delimited_group(&mut self) -> PResult<NodeId> {
         self.with_recursion(|p| {
             let group_start_pos = p.cursor.pos();
             let group_start_byte = p.cursor.byte_pos();
@@ -136,9 +152,10 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                     }
                 };
 
-                let children = p.parse_math_content(MathListKind::Delimited)?;
+                let base = p.parse_math_content_into(MathListKind::Delimited)?;
 
                 if p.cursor.eat(Token::ControlSeq("right")).is_none() {
+                    p.items_buf.truncate(base);
                     let span = p.cursor.span_of_range(group_start_pos..p.cursor.pos());
                     return p.fail_err(
                         diagnostics::left_right_delimiter(
@@ -153,6 +170,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                 let right = match p.try_parse_delimiter() {
                     Some(delim) => delim,
                     None => {
+                        p.items_buf.truncate(base);
                         let err_span = p.cursor.peek_span();
                         return p.fail_err(
                             diagnostics::left_right_delimiter(
@@ -165,29 +183,29 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                 };
 
                 let span = p.cursor.span_of_range(group_start_pos..p.cursor.pos());
-                let (nodes, span_kids) = tree::decompose_children(children);
-                Ok(ParsedNode::with_kids(
-                    SyntaxNode::Group {
+                let children = p.take_items_from(base);
+                Ok(p.alloc_node(
+                    Node::Group {
                         mode: ContentMode::Math,
-                        kind: GroupKind::Delimited { left, right },
-                        children: nodes,
+                        kind: GroupKind::delimited(left, right),
+                        children,
                     },
                     span,
-                    span_kids,
                 ))
             })
         })
     }
 
     /// Parse `$ ... $` inline math inside text mode.
-    pub(super) fn parse_inline_math_dollar(&mut self) -> PResult<ParsedNode> {
+    pub(super) fn parse_inline_math_dollar(&mut self) -> PResult<NodeId> {
         self.with_recursion(|p| {
             let start_pos = p.cursor.pos();
             let opener_span = p.expect(Token::MathShift, "'$'")?;
 
-            let children = p.parse_math_content(MathListKind::Plain)?;
+            let base = p.parse_math_content_into(MathListKind::Plain)?;
 
             if p.cursor.eat(Token::MathShift).is_none() {
+                p.items_buf.truncate(base);
                 if p.cursor.is_at_end() {
                     return p.fail_err(
                         diagnostics::unclosed_inline_math(opener_span),
@@ -200,45 +218,44 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             }
 
             let span = p.cursor.span_of_range(start_pos..p.cursor.pos());
-            let (nodes, span_kids) = tree::decompose_children(children);
-            Ok(ParsedNode::with_kids(
-                SyntaxNode::Group {
+            let children = p.take_items_from(base);
+            Ok(p.alloc_node(
+                Node::Group {
                     mode: ContentMode::Math,
                     kind: GroupKind::InlineMath,
-                    children: nodes,
+                    children,
                 },
                 span,
-                span_kids,
             ))
         })
     }
 
     /// Parse `\( ... \)` inline math inside text mode.
-    pub(super) fn parse_inline_math_paren(&mut self) -> PResult<ParsedNode> {
+    pub(super) fn parse_inline_math_paren(&mut self) -> PResult<NodeId> {
         self.with_recursion(|p| {
             let start_pos = p.cursor.pos();
             p.cursor.bump(); // consume `\(`
 
-            let children = p.with_math_stop(MathStop::ControlParen, |p| {
-                p.parse_math_content(MathListKind::Plain)
+            let base = p.with_math_stop(MathStop::ControlParen, |p| {
+                p.parse_math_content_into(MathListKind::Plain)
             })?;
 
             if p.cursor.eat(Token::ControlSeq(")")).is_none() {
+                p.items_buf.truncate(base);
                 let err_span = p.cursor.peek_span();
                 let found = p.cursor.peek();
                 return Err(p.emit_unclosed_at_eof_or_expected(err_span, &["\\)"], found, None));
             }
 
             let span = p.cursor.span_of_range(start_pos..p.cursor.pos());
-            let (nodes, span_kids) = tree::decompose_children(children);
-            Ok(ParsedNode::with_kids(
-                SyntaxNode::Group {
+            let children = p.take_items_from(base);
+            Ok(p.alloc_node(
+                Node::Group {
                     mode: ContentMode::Math,
                     kind: GroupKind::InlineMath,
-                    children: nodes,
+                    children,
                 },
                 span,
-                span_kids,
             ))
         })
     }

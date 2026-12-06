@@ -83,17 +83,45 @@ impl std::fmt::Display for PackageLoadError {
 
 impl std::error::Error for PackageLoadError {}
 
-/// The knowledge base separates raw storage from the parser-facing view:
-///
-/// - `commands` / `command_idx_by_name`: raw explicit command store.
-/// - `characters` / `character_idx_by_name`: raw character store.
-/// - `character_command_views`: zero-arg Prefix commands projected from characters,
-///   so the parser can still recognize character control sequences as commands.
-/// - `active_command_idx_by_name`: the single parser-facing index that tells
-///   `lookup_command()` whether the active entry for a name comes from an
-///   explicit command or a character-derived view.
-/// - `suppressed_command_names`: names removed via `remove_item(Command)`.
-///   Prevents a deleted name from "reviving" through a character fallback.
+/// Compact 256-bit Bloom filter for fast negative rejection of control-sequence
+/// and environment names before touching a hash table.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NameBloom([u64; 4]);
+
+impl NameBloom {
+    #[inline]
+    pub const fn new() -> Self {
+        Self([0; 4])
+    }
+
+    #[inline(always)]
+    fn positions(name: &str) -> (usize, u64, usize, u64) {
+        let bytes = name.as_bytes();
+        let len = bytes.len();
+        let b0 = bytes.first().copied().unwrap_or(0) as u64;
+        let b1 = bytes.last().copied().unwrap_or(0) as u64;
+        let bm = bytes.get(len >> 1).copied().unwrap_or(0) as u64;
+        let key = b0 | (b1 << 8) | (bm << 16) | ((len as u64) << 24);
+        let h = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let p1 = (h >> 56) as usize;
+        let p2 = ((h >> 48) & 0xFF) as usize;
+        (p1 >> 6, 1u64 << (p1 & 63), p2 >> 6, 1u64 << (p2 & 63))
+    }
+
+    #[inline]
+    pub fn insert(&mut self, name: &str) {
+        let (i1, m1, i2, m2) = Self::positions(name);
+        self.0[i1] |= m1;
+        self.0[i2] |= m2;
+    }
+
+    #[inline(always)]
+    pub fn may_contain(&self, name: &str) -> bool {
+        let (i1, m1, i2, m2) = Self::positions(name);
+        (self.0[i1] & m1) != 0 && (self.0[i2] & m2) != 0
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Catalog {
     commands: Vec<ActiveCommandRecord>,
@@ -104,10 +132,16 @@ pub struct Catalog {
     control_delimiter_idx_by_name: FxHashMap<&'static str, usize>,
     char_delimiter_idx_by_name: FxHashMap<&'static str, usize>,
     character_command_views: Vec<ActiveCommandRecord>,
-    active_command_idx_by_name: FxHashMap<String, ActiveCommandSource>,
+    active_command_idx_by_name: FxHashMap<&'static str, ActiveCommandSource>,
     suppressed_command_names: FxHashSet<String>,
     envs: Vec<ActiveEnvironmentRecord>,
     env_idx_by_name: FxHashMap<&'static str, usize>,
+    /// 256-bit Bloom filter over active `CommandKind::Infix` command names so
+    /// the parser rejects non-infix control sequences without a hash lookup.
+    infix_bloom: NameBloom,
+    /// 256-bit Bloom filter over active commands that declare at least one
+    /// non-required argument slot and can therefore capture a trailing sibling.
+    capturing_command_bloom: NameBloom,
 }
 
 /// Tracks whether the parser-facing active command for a name points to
@@ -133,6 +167,8 @@ impl Catalog {
             suppressed_command_names: FxHashSet::default(),
             envs: Vec::new(),
             env_idx_by_name: FxHashMap::default(),
+            infix_bloom: NameBloom::new(),
+            capturing_command_bloom: NameBloom::new(),
         }
     }
 
@@ -165,6 +201,24 @@ impl Catalog {
         Ok(kb)
     }
 
+    /// Fast check for whether `name` is an active infix command.
+    #[inline]
+    pub fn is_infix_command(&self, name: &str) -> bool {
+        if !self.infix_bloom.may_contain(name) {
+            return false;
+        }
+        self.lookup_command(name)
+            .is_some_and(|meta| meta.kind == CommandKind::Infix)
+    }
+
+    /// Fast negative filter for whether `name` may capture a trailing sibling
+    /// via an omitted non-required argument slot.
+    #[inline(always)]
+    pub fn may_capture_trailing(&self, name: &str) -> bool {
+        self.capturing_command_bloom.may_contain(name)
+    }
+
+    #[inline]
     pub fn lookup_command(&self, name: &str) -> Option<&ActiveCommandRecord> {
         if !self.suppressed_command_names.is_empty() && self.suppressed_command_names.contains(name)
         {
@@ -178,6 +232,7 @@ impl Catalog {
     }
 
     /// Look up only the explicit (non-character-derived) command for `name`.
+    #[inline]
     pub fn lookup_explicit_command(&self, name: &str) -> Option<&ActiveCommandRecord> {
         self.command_idx_by_name
             .get(name)
@@ -186,6 +241,7 @@ impl Catalog {
     }
 
     /// Look up raw character metadata by control-sequence name.
+    #[inline]
     pub fn lookup_character(&self, name: &str) -> Option<&ActiveCharacterRecord> {
         self.character_idx_by_name
             .get(name)
@@ -195,6 +251,7 @@ impl Catalog {
 
     /// Look up character metadata for `name` only when its parser-facing active
     /// command view comes from a character rather than an explicit command.
+    #[inline]
     pub fn lookup_active_character(&self, name: &str) -> Option<&ActiveCharacterRecord> {
         if !self.suppressed_command_names.is_empty() && self.suppressed_command_names.contains(name)
         {
@@ -207,6 +264,7 @@ impl Catalog {
     }
 
     /// Look up environment metadata by name.
+    #[inline]
     pub fn lookup_env(&self, name: &str) -> Option<&ActiveEnvironmentRecord> {
         self.env_idx_by_name
             .get(name)
@@ -214,6 +272,7 @@ impl Catalog {
             .map(|idx| &self.envs[idx])
     }
 
+    #[inline]
     pub fn lookup_delimiter(
         &self,
         name: &str,
@@ -371,8 +430,17 @@ impl Catalog {
         idx_by_name.remove(name).is_some()
     }
 
-    fn set_active_command_source(&mut self, name: impl Into<String>, source: ActiveCommandSource) {
-        self.active_command_idx_by_name.insert(name.into(), source);
+    fn set_active_command_source(&mut self, name: &'static str, source: ActiveCommandSource) {
+        if let ActiveCommandSource::Explicit(idx) = source {
+            let cmd = &self.commands[idx];
+            if cmd.kind == CommandKind::Infix {
+                self.infix_bloom.insert(name);
+            }
+            if cmd.argspec.args.iter().any(|slot| !slot.required) {
+                self.capturing_command_bloom.insert(name);
+            }
+        }
+        self.active_command_idx_by_name.insert(name, source);
     }
 
     fn append_command_meta(&mut self, meta: ActiveCommandRecord) -> usize {
@@ -439,7 +507,7 @@ impl Catalog {
         });
 
         let view_idx = self.upsert_character_command_view(make_command_meta(
-            name.clone(),
+            name,
             CommandKind::Prefix,
             allowed_mode,
             vec![],
@@ -447,7 +515,8 @@ impl Catalog {
             String::new(),
             vec![package.to_string()],
         ));
-        self.set_active_command_source(name, ActiveCommandSource::Character(view_idx));
+        let static_name = self.character_command_views[view_idx].name;
+        self.set_active_command_source(static_name, ActiveCommandSource::Character(view_idx));
     }
 
     fn insert_builtin_character_with_package(

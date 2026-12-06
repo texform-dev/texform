@@ -2553,4 +2553,21 @@ mod tests {
         });
         ast.set_brace_group_kind(group, GroupKind::Implicit);
     }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "would leave node")]
+    fn parser_truncate_rejects_dangling_parent_link() {
+        let mut ast = Ast::new();
+        let child = ast.parser_alloc_leaf(Node::Char('x'));
+        let watermark = ast.slot_capacity();
+        let parent = ast.parser_alloc_node(Node::Group {
+            children: vec![child],
+            kind: GroupKind::Explicit,
+            mode: ContentMode::Math,
+        });
+        assert_eq!(ast.parent_id(child), Some(parent));
+
+        ast.parser_truncate(watermark);
+    }
 }

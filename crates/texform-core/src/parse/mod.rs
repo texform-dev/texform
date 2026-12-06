@@ -7,15 +7,16 @@ mod infix_scope;
 pub(crate) mod parser;
 pub(crate) mod recovery;
 mod result;
-pub(crate) mod tree;
 
 use crate::document::Document;
-use crate::lexer::lex_source;
+use crate::lexer::{lex_source, lex_source_into_reusing};
 use crate::parse::cursor::Cursor;
 use crate::parse::diagnostics::finish_diagnostics;
 use crate::parse::parser::TokenParser;
-use crate::parse::tree::promote_to_root;
 use texform_interface::syntax_node::SyntaxNode;
+
+#[doc(hidden)]
+pub use parser::ParseScratch;
 
 pub use crate::knowledge::default_package_names;
 pub use config::ParseConfig;
@@ -34,7 +35,7 @@ pub use result::{
     ParseDiagnostic, ParseDiagnosticContext, ParseDiagnosticKind, ParseError, ParseResult, Span,
 };
 
-/// Parse `src` in `mode` using the recursive-descent parser.
+/// Parse `src` in `mode` directly into a [`Document`] with dense spans.
 pub(crate) fn parse_with_context_mode(
     ctx: &ParseContext,
     src: &str,
@@ -52,14 +53,12 @@ pub(crate) fn parse_with_context_mode(
     };
 
     let cursor = Cursor::from_stream(&stream, src.len());
-    let mut parser = TokenParser::new(cursor, src, ctx, config);
-    let output = parser.parse_root(mode).ok();
-    let diagnostics = finish_diagnostics(parser.into_diagnostics());
+    let mut parser = TokenParser::new_with_mode(cursor, src, ctx, config, mode, true);
+    let ok = parser.parse_root(mode).is_ok();
+    let (ast, spans, has_errors, raw_diagnostics) = parser.into_parts();
+    let diagnostics = finish_diagnostics(raw_diagnostics);
 
-    let document = output.map(|node| {
-        let (syntax, span_tree) = node.finish_root();
-        Document::from_syntax_with_spans(ctx, &syntax, &span_tree)
-    });
+    let document = ok.then(|| Document::from_parser_ast(ctx, ast, spans, has_errors));
 
     ParseResult {
         document,
@@ -67,8 +66,67 @@ pub(crate) fn parse_with_context_mode(
     }
 }
 
+/// Fast path for `TransformEngine::normalize` reusing caller-owned scratch
+/// buffers (`spans`, `items_buf`, and `ast`).
+///
+/// On success, the parsed AST is stored in `scratch.ast`. On failure, falls
+/// back to the full document parse so [`ParseError::document`] keeps spans.
+pub(crate) fn parse_ast_complete_with_scratch(
+    ctx: &ParseContext,
+    src: &str,
+    config: &ParseConfig,
+    mode: ContentMode,
+    scratch: &mut ParseScratch,
+) -> Result<(), ParseError> {
+    let tokens = match lex_source_into_reusing(src, &mut scratch.tokens, &mut scratch.spans) {
+        Ok(tokens) => tokens,
+        Err(diag) => {
+            return Err(ParseError {
+                diagnostics: vec![diag],
+                document: None,
+            });
+        }
+    };
+
+    let (ok, has_errors, raw_diagnostics) = {
+        let cursor = Cursor::new(tokens.as_slice(), &scratch.spans, src.len());
+        let mut parser = TokenParser::new_with_scratch(
+            cursor,
+            src,
+            ctx,
+            config,
+            mode,
+            &mut scratch.ast,
+            &mut scratch.items_buf,
+        );
+        let ok = parser.parse_root(mode).is_ok();
+        let (has_errors, raw_diagnostics) =
+            parser.finish_into_scratch(&mut scratch.ast, &mut scratch.items_buf);
+        (ok, has_errors, raw_diagnostics)
+    };
+    if ok && !has_errors {
+        #[cfg(debug_assertions)]
+        scratch.ast.assert_invariants();
+        return Ok(());
+    }
+
+    if !ok {
+        return Err(ParseError {
+            diagnostics: finish_diagnostics(raw_diagnostics),
+            document: None,
+        });
+    }
+
+    // Rare partial recovery path: re-parse with spans so `ParseError::document`
+    // matches `Parser::parse().try_into_document()` exactly.
+    match parse_with_context_mode(ctx, src, config, mode).try_into_document() {
+        Ok(_) => unreachable!("partial parse must contain errors"),
+        Err(err) => Err(err),
+    }
+}
+
 /// Parse `src` in `mode` directly to a `SyntaxNode` without building a `Document`
-/// arena or span map. Intended for read-only corpus analysis tools.
+/// or span map. Intended for read-only corpus analysis tools.
 pub(crate) fn parse_syntax_with_context_mode(
     ctx: &ParseContext,
     src: &str,
@@ -81,10 +139,11 @@ pub(crate) fn parse_syntax_with_context_mode(
     };
 
     let cursor = Cursor::from_stream(&stream, src.len());
-    let mut parser = TokenParser::new(cursor, src, ctx, config);
-    let output = parser.parse_root(mode).ok();
-    let diagnostics = finish_diagnostics(parser.into_diagnostics());
-    let syntax = output.map(|node| promote_to_root(node.node));
+    let mut parser = TokenParser::new_with_mode(cursor, src, ctx, config, mode, false);
+    let ok = parser.parse_root(mode).is_ok();
+    let (ast, _, _, raw_diagnostics) = parser.into_parts();
+    let diagnostics = finish_diagnostics(raw_diagnostics);
+    let syntax = ok.then(|| ast.to_syntax_root());
 
     (syntax, diagnostics)
 }

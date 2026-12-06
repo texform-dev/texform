@@ -9,12 +9,11 @@ mod math;
 pub(crate) mod scalar;
 mod text;
 
-use texform_interface::syntax_node::{ContentMode, SyntaxNode};
+use texform_interface::syntax_node::ContentMode;
 
 use crate::lexer::Token;
 use crate::parse::diagnostics;
 use crate::parse::parser::{PResult, RecoveryHint, TokenParser};
-use crate::parse::tree::{self, ParsedNode};
 pub(super) use math::MathBoundaryKind;
 pub(super) use math::MathListKind;
 
@@ -28,19 +27,19 @@ pub(super) fn other_mode(mode: ContentMode) -> ContentMode {
 }
 
 impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
-    /// Parse a top-level math or text formula and promote it to
-    /// [`SyntaxNode::Root`].
+    /// Parse a top-level math or text formula directly into the parser's AST root.
     ///
     /// Fails if unexpected trailing tokens remain after the content loop
     /// finishes (e.g. unmatched `}`, `\right`, `\end`, or `$` in math mode).
-    pub(crate) fn parse_root(&mut self, mode: ContentMode) -> PResult<ParsedNode> {
+    pub(crate) fn parse_root(&mut self, mode: ContentMode) -> PResult<()> {
         let start_pos = self.cursor.pos();
-        let children = match mode {
-            ContentMode::Math => self.parse_math_content(MathListKind::Plain)?,
-            ContentMode::Text => self.parse_text_content()?,
+        let base = match mode {
+            ContentMode::Math => self.parse_math_content_into(MathListKind::Plain)?,
+            ContentMode::Text => self.parse_text_content_into()?,
         };
 
         if !self.cursor.is_at_end() {
+            self.items_buf.truncate(base);
             let found = self.cursor.peek();
             let span = self.cursor.peek_span();
             if mode == ContentMode::Math && found == Some(Token::MathShift) {
@@ -53,15 +52,11 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         }
 
         let span = self.cursor.span_of_range(start_pos..self.cursor.pos());
-        let (nodes, span_kids) = tree::decompose_children(children);
-        Ok(ParsedNode::with_kids(
-            SyntaxNode::Root {
-                mode,
-                children: nodes,
-            },
-            span,
-            span_kids,
-        ))
+        let children = self.take_items_from(base);
+        let root = self.ast.root();
+        self.ast.parser_finish_root(children);
+        self.set_span(root, span);
+        Ok(())
     }
 }
 
@@ -76,22 +71,23 @@ mod tests {
     use crate::parse::diagnostics::finish_diagnostics;
     use crate::parse::parser::TokenParser;
     use crate::parse::result::{ParseDiagnostic, ParseDiagnosticKind};
-    use crate::parse::tree::SpanTree;
 
     fn parse_root_raw(
         ctx: &ParseContext,
         src: &str,
         config: &ParseConfig,
         mode: ContentMode,
-    ) -> (Option<(SyntaxNode, SpanTree)>, Vec<ParseDiagnostic>) {
+    ) -> (Option<SyntaxNode>, Vec<ParseDiagnostic>) {
         let stream = match lex_source(src) {
             Ok(stream) => stream,
             Err(diag) => return (None, vec![diag]),
         };
         let cursor = Cursor::from_stream(&stream, src.len());
-        let mut parser = TokenParser::new(cursor, src, ctx, config);
-        let output = parser.parse_root(mode).ok().map(|node| node.finish_root());
-        let diags = finish_diagnostics(parser.into_diagnostics());
+        let mut parser = TokenParser::new_with_mode(cursor, src, ctx, config, mode, false);
+        let ok = parser.parse_root(mode).is_ok();
+        let (ast, _, _, raw_diags) = parser.into_parts();
+        let output = ok.then(|| ast.to_syntax_root());
+        let diags = finish_diagnostics(raw_diags);
         (output, diags)
     }
 
@@ -141,7 +137,7 @@ mod tests {
         };
         let (out, diags) =
             parse_root_raw(ctx, r"\mycmd{x} + y", &reject_recover, ContentMode::Math);
-        let (root, _) = out.expect("should recover unknown command head");
+        let root = out.expect("should recover unknown command head");
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].kind, ParseDiagnosticKind::UnknownCommand);
         assert!(matches!(root, SyntaxNode::Root { ref children, .. } if children.len() == 4));

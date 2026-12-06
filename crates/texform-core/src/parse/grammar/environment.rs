@@ -3,13 +3,13 @@
 
 use std::borrow::Cow;
 
-use texform_interface::syntax_node::{ContentMode, GroupKind, SyntaxNode};
+use texform_interface::syntax_node::ContentMode;
 
+use crate::ast::{AstStr, GroupKind, Node, NodeId};
 use crate::lexer::Token;
 use crate::parse::diagnostics;
 use crate::parse::parser::{OpenEnv, PResult, ParseAbort, RecoveryHint, TokenParser};
 use crate::parse::result::Span;
-use crate::parse::tree::{self, ParsedNode};
 
 use super::command::downgrade_inner_arg_abort;
 use super::math::MathListKind;
@@ -56,7 +56,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         &mut self,
         current_mode: ContentMode,
         begin_span: Span,
-    ) -> PResult<ParsedNode> {
+    ) -> PResult<NodeId> {
         self.with_recursion(|p| {
             let env_start_pos = p.cursor.pos();
             p.cursor.bump(); // consume `\begin`
@@ -65,18 +65,18 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             let (name, name_span) = p.parse_env_name()?;
             let header_span = Span::new(begin_span.start, name_span.end);
 
-            let (cmd_args, known, body_mode) = if let Some(meta) =
+            let (args, known, body_mode) = if let Some(meta) =
                 p.ctx.lookup_env(name.as_ref(), current_mode)
             {
                 let args_spec = meta.argspec.args;
                 let body_mode = meta.body_mode;
-                let cmd_args = if args_spec.is_empty() {
+                let args = if args_spec.is_empty() {
                     Vec::new()
                 } else {
                     p.parse_argument_slots(args_spec, "environment argument", false)
                         .map_err(downgrade_inner_arg_abort)?
                 };
-                (cmd_args, true, body_mode)
+                (args, true, body_mode)
             } else if p
                 .ctx
                 .lookup_env(name.as_ref(), other_mode(current_mode))
@@ -102,25 +102,24 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
 
             let (body, eof_reported) = p.with_env(open_env, row_break_skips, |p| {
                 p.with_context("environment body", body_start_byte, |p| {
-                    let children = match body_mode {
-                        ContentMode::Math => p.parse_math_content(MathListKind::RowBreaking)?,
-                        ContentMode::Text => p.parse_text_content()?,
+                    let base = match body_mode {
+                        ContentMode::Math => {
+                            p.parse_math_content_into(MathListKind::RowBreaking)?
+                        }
+                        ContentMode::Text => p.parse_text_content_into()?,
                     };
                     let body_span = p.cursor.span_of_range(body_start_pos..p.cursor.pos());
-                    let (nodes, span_kids) = tree::decompose_children(children);
+                    let children = p.take_items_from(base);
                     let eof_reported = p.active_env_eof_reported();
-                    Ok((
-                        ParsedNode::with_kids(
-                            SyntaxNode::Group {
-                                mode: body_mode,
-                                kind: GroupKind::Implicit,
-                                children: nodes,
-                            },
-                            body_span,
-                            span_kids,
-                        ),
-                        eof_reported,
-                    ))
+                    let body_id = p.alloc_node(
+                        Node::Group {
+                            mode: body_mode,
+                            kind: GroupKind::Implicit,
+                            children,
+                        },
+                        body_span,
+                    );
+                    Ok((body_id, eof_reported))
                 })
             })?;
 
@@ -130,20 +129,14 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             p.parse_environment_closing(name.as_ref(), eof_reported)?;
 
             let span = p.cursor.span_of_range(env_start_pos..p.cursor.pos());
-            let (args, mut span_kids) = tree::decompose_args(cmd_args);
-            let (body_node, body_tree) = body.into_span_tree();
-            // Environment span subtree order is [args..., body].
-            span_kids.push(body_tree);
-
-            Ok(ParsedNode::with_kids(
-                SyntaxNode::Environment {
-                    name: name.into_owned(),
-                    args,
+            Ok(p.alloc_node(
+                Node::Environment {
+                    name: AstStr::from(name.as_ref()),
+                    args: args.into_boxed_slice(),
                     known,
-                    body: Box::new(body_node),
+                    body,
                 },
                 span,
-                span_kids,
             ))
         })
     }

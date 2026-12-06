@@ -3,13 +3,13 @@
 //! Operates purely on [`TokenParser`] state and [`Cursor`] primitives without
 //! depending on `grammar/` or re-lexing the source.
 
-use texform_interface::syntax_node::{ContentMode, SyntaxNode};
+use texform_interface::syntax_node::ContentMode;
 
+use crate::ast::NodeId;
 use crate::lexer::Token;
 use crate::parse::parser::{
     Checkpoint, MathStop, PResult, ParseAbort, RecoveryHint, TokenParser, is_math_hard_stop,
 };
-use crate::parse::tree::ParsedNode;
 
 /// Returns `true` when `token` belongs to the Sync-Set for `mode` and
 /// `math_stop`.
@@ -36,10 +36,14 @@ impl TokenParser<'_, '_, '_> {
         cp: Checkpoint,
         hint: RecoveryHint,
         mode: ContentMode,
-    ) -> PResult<ParsedNode> {
+    ) -> PResult<NodeId> {
         if self.config.abort_on_error {
             return Err(ParseAbort { hint });
         }
+
+        // Discard any partial AST nodes created during the failed item attempt
+        // before emitting the replacement Error leaf.
+        self.truncate_ast(cp.ast_len, cp.has_errors);
 
         let message = self
             .diagnostics()
@@ -59,10 +63,7 @@ impl TokenParser<'_, '_, '_> {
                 }
                 let span = self.cursor.span_of_range(cp.pos..end_pos);
                 let snippet = self.slice_snippet(span);
-                Ok(ParsedNode::leaf(
-                    SyntaxNode::Error { message, snippet },
-                    span,
-                ))
+                Ok(self.alloc_error(message, snippet, span))
             }
 
             RecoveryHint::UnknownCommandHead => {
@@ -76,10 +77,7 @@ impl TokenParser<'_, '_, '_> {
                 }
                 let span = self.cursor.span_of_range(start_pos..self.cursor.pos());
                 let snippet = self.slice_snippet(span);
-                Ok(ParsedNode::leaf(
-                    SyntaxNode::Error { message, snippet },
-                    span,
-                ))
+                Ok(self.alloc_error(message, snippet, span))
             }
 
             RecoveryHint::CommandModeError => {
@@ -116,10 +114,7 @@ impl TokenParser<'_, '_, '_> {
 
                 let span = self.cursor.span_of_range(start_pos..self.cursor.pos());
                 let snippet = self.slice_snippet(span);
-                Ok(ParsedNode::leaf(
-                    SyntaxNode::Error { message, snippet },
-                    span,
-                ))
+                Ok(self.alloc_error(message, snippet, span))
             }
 
             RecoveryHint::Skip => self.recover_skip(cp, hint, mode, message),
@@ -132,7 +127,7 @@ impl TokenParser<'_, '_, '_> {
         hint: RecoveryHint,
         mode: ContentMode,
         message: String,
-    ) -> PResult<ParsedNode> {
+    ) -> PResult<NodeId> {
         self.cursor.set_pos(cp.pos);
         if mode == ContentMode::Math {
             self.cursor.skip_ws();
@@ -222,10 +217,7 @@ impl TokenParser<'_, '_, '_> {
 
         let span = self.cursor.span_of_range(start_pos..self.cursor.pos());
         let snippet = self.slice_snippet(span);
-        Ok(ParsedNode::leaf(
-            SyntaxNode::Error { message, snippet },
-            span,
-        ))
+        Ok(self.alloc_error(message, snippet, span))
     }
 }
 
@@ -234,6 +226,7 @@ mod tests {
     use std::borrow::Cow;
 
     use super::*;
+    use crate::ast::Node;
     use crate::lexer::lex_source;
     use crate::parse::config::ParseConfig;
     use crate::parse::context::ParseContext;
@@ -310,13 +303,13 @@ mod tests {
             .recover_item(cp, RecoveryHint::UnknownCommandHead, ContentMode::Math)
             .unwrap();
         assert_eq!(
-            node.node,
-            SyntaxNode::Error {
-                message: r"Unknown command: \mycmd".to_string(),
-                snippet: r"\mycmd".to_string(),
+            p.ast.node(node),
+            &Node::Error {
+                message: r"Unknown command: \mycmd".into(),
+                snippet: r"\mycmd".into(),
             }
         );
-        assert_eq!(node.span, Span::new(0, 6));
+        assert_eq!(p.node_span(node), Span::new(0, 6));
         assert_eq!(p.cursor.peek(), Some(Token::LBrace));
     }
 
@@ -338,13 +331,13 @@ mod tests {
             .recover_item(cp, RecoveryHint::CommandModeError, ContentMode::Text)
             .unwrap();
         assert_eq!(
-            node.node,
-            SyntaxNode::Error {
-                message: r"Command \frac is not allowed in text mode".to_string(),
-                snippet: r"\frac[opt]{a}{b}".to_string(),
+            p.ast.node(node),
+            &Node::Error {
+                message: r"Command \frac is not allowed in text mode".into(),
+                snippet: r"\frac[opt]{a}{b}".into(),
             }
         );
-        assert_eq!(node.span, Span::new(0, 16));
+        assert_eq!(p.node_span(node), Span::new(0, 16));
         // Trailing space before `+ z` is preserved for the next sibling.
         assert_eq!(p.cursor.peek(), Some(Token::Whitespaces));
     }
@@ -371,13 +364,13 @@ mod tests {
             .recover_item(cp, RecoveryHint::MissingScriptContent, ContentMode::Math)
             .unwrap();
         assert_eq!(
-            node.node,
-            SyntaxNode::Error {
-                message: "Missing superscript content".to_string(),
-                snippet: "x^".to_string(),
+            p.ast.node(node),
+            &Node::Error {
+                message: "Missing superscript content".into(),
+                snippet: "x^".into(),
             }
         );
-        assert_eq!(node.span, Span::new(1, 3));
+        assert_eq!(p.node_span(node), Span::new(1, 3));
         assert_eq!(p.cursor.peek(), Some(Token::RBrace));
     }
 
@@ -408,11 +401,11 @@ mod tests {
                 .unwrap()
         });
         assert_eq!(
-            node.node,
-            SyntaxNode::Error {
+            p.ast.node(node),
+            &Node::Error {
                 message: r"Environment name mismatch: expected \end{align}, found \end{matrix}"
-                    .to_string(),
-                snippet: r"\begin{align} x".to_string(),
+                    .into(),
+                snippet: r"\begin{align} x".into(),
             }
         );
         assert_eq!(p.cursor.peek(), Some(Token::Whitespaces));
@@ -434,11 +427,11 @@ mod tests {
             .recover_item(cp, RecoveryHint::Skip, ContentMode::Math)
             .unwrap();
         assert_eq!(
-            node2.node,
-            SyntaxNode::Error {
+            p2.ast.node(node2),
+            &Node::Error {
                 message: r"Environment name mismatch: expected \end{matrix}, found \end{align}"
-                    .to_string(),
-                snippet: r"\begin{matrix} x \end{align}".to_string(),
+                    .into(),
+                snippet: r"\begin{matrix} x \end{align}".into(),
             }
         );
         p2.cursor.skip_ws();
@@ -460,10 +453,10 @@ mod tests {
                 .unwrap()
         });
         assert_eq!(
-            node.node,
-            SyntaxNode::Error {
-                message: r"Unknown command: \bad".to_string(),
-                snippet: "a b".to_string(),
+            p.ast.node(node),
+            &Node::Error {
+                message: r"Unknown command: \bad".into(),
+                snippet: "a b".into(),
             }
         );
         p.cursor.skip_ws();

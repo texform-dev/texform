@@ -37,6 +37,11 @@ impl<T> NodeMap<T> {
     }
 
     #[inline]
+    pub(crate) fn from_raw_slots(slots: Vec<Option<(NonZeroU32, T)>>) -> Self {
+        Self { slots }
+    }
+
+    #[inline]
     pub(crate) fn get(&self, id: NodeId) -> Option<&T> {
         match self.slots.get(id.index()) {
             Some(Some((ver, val))) if *ver == id.version() => Some(val),
@@ -302,6 +307,17 @@ impl Ast {
         self.child_vec_pool.take(min_cap)
     }
 
+    /// Borrow a reusable `Vec<NodeId>` populated from `slice`.
+    #[inline]
+    pub(crate) fn take_child_vec_from_slice(&mut self, slice: &[NodeId]) -> Vec<NodeId> {
+        if slice.is_empty() {
+            return Vec::new();
+        }
+        let mut out = self.child_vec_pool.take(slice.len());
+        out.extend_from_slice(slice);
+        out
+    }
+
     /// Borrow a reusable `Vec<ArgumentSlot>` with at least `min_cap` capacity
     /// from this AST's internal free-list.
     #[inline]
@@ -317,6 +333,73 @@ impl Ast {
     #[inline]
     pub(super) fn recycle_discarded_node(&mut self, mut node: Node) {
         recycle_node_vecs(&mut node, &mut self.child_vec_pool, &mut self.arg_vec_pool);
+    }
+
+    /// Reset this AST to an empty tree with `mode`, retaining allocated arena
+    /// buffers and recycling inner node vectors up to a bounded capacity.
+    #[doc(hidden)]
+    pub fn reset_for_reuse(&mut self, mode: ContentMode, min_capacity: usize) {
+        self.clear_for_pool();
+        let target = min_capacity.max(1);
+        if self.slots.capacity() < target {
+            self.slots.reserve(target);
+            self.parents.reserve(target);
+        }
+        let version = NonZeroU32::MIN;
+        self.slots.push(ArenaSlot {
+            version,
+            meta: 0,
+            node: Node::Root {
+                children: Vec::new(),
+                mode,
+            },
+        });
+        self.parents.push(None);
+        self.live_count = 1;
+        self.root = NodeId { index: 0, version };
+    }
+
+    /// Zero-allocation empty placeholder used only while temporarily moving an
+    /// `Ast` out of a reusable scratch pool.
+    #[inline]
+    pub(crate) fn empty_placeholder() -> Self {
+        Ast {
+            slots: Vec::new(),
+            parents: Vec::new(),
+            free_head: FREE_LIST_END,
+            live_count: 0,
+            detached_count: 0,
+            summary_flags: 0,
+            root: NodeId {
+                index: 0,
+                version: NonZeroU32::MIN,
+            },
+            child_vec_pool: VecPool::default(),
+            arg_vec_pool: VecPool::default(),
+        }
+    }
+
+    /// Release node payloads (recycling small inner Vecs) and trim backing
+    /// storage above the retained cap.
+    #[doc(hidden)]
+    pub fn clear_for_pool(&mut self) {
+        const MAX_RETAINED_SLOTS: usize = 4096;
+        for mut slot in self.slots.drain(..) {
+            recycle_node_vecs(
+                &mut slot.node,
+                &mut self.child_vec_pool,
+                &mut self.arg_vec_pool,
+            );
+        }
+        self.parents.clear();
+        if self.slots.capacity() > MAX_RETAINED_SLOTS {
+            self.slots.shrink_to(MAX_RETAINED_SLOTS);
+            self.parents.shrink_to(MAX_RETAINED_SLOTS);
+        }
+        self.free_head = FREE_LIST_END;
+        self.live_count = 0;
+        self.detached_count = 0;
+        self.summary_flags = 0;
     }
 
     /// Allocate a raw arena slot without wiring parent links or detached flags.
@@ -483,6 +566,37 @@ impl Ast {
         self.try_visit_preorder(self.root, &mut |id| f(id, self.node(id)))
     }
 
+    /// Parser fast path: append a childless node directly to the dense arena.
+    #[inline]
+    pub(crate) fn parser_alloc_leaf(&mut self, node: Node) -> NodeId {
+        self.summary_flags |= node_summary_flags(&node);
+        assert!(
+            self.slots.len() < FREE_LIST_END as usize,
+            "AST node count exceeds u32::MAX - 1"
+        );
+        let idx = self.slots.len() as u32;
+        let version = NonZeroU32::MIN;
+        self.slots.push(ArenaSlot {
+            version,
+            meta: 0,
+            node,
+        });
+        self.parents.push(None);
+        self.live_count += 1;
+        NodeId {
+            index: idx,
+            version,
+        }
+    }
+
+    /// Parser fast path: append a node and wire parent links for its direct children.
+    #[inline]
+    pub(crate) fn parser_alloc_node(&mut self, node: Node) -> NodeId {
+        let id = self.parser_alloc_leaf(node);
+        self.wire_children_parents(id);
+        id
+    }
+
     #[inline]
     pub(super) fn wire_children_parents(&mut self, id: NodeId) {
         let slots = &self.slots;
@@ -490,6 +604,40 @@ impl Ast {
         Self::for_each_node_edge(&slots[id.index()].node, |child, slot| {
             parents[child.index()] = Some(CompactParentLink::new(id, slot));
         });
+    }
+
+    /// Parser fast path: install top-level children into the root slot (index 0).
+    #[inline]
+    pub(crate) fn parser_finish_root(&mut self, children: Vec<NodeId>) {
+        let root = self.root;
+        if let Node::Root { children: dst, .. } = &mut self.slots[root.index()].node {
+            *dst = children;
+        } else {
+            unreachable!("slot 0 must be Node::Root");
+        }
+        self.wire_children_parents(root);
+    }
+
+    /// Parser fast path: discard all nodes allocated since `watermark`.
+    #[inline]
+    pub(crate) fn parser_truncate(&mut self, watermark: usize) {
+        debug_assert!(watermark >= 1 && watermark <= self.slots.len());
+        debug_assert_eq!(self.free_head, FREE_LIST_END);
+        #[cfg(debug_assertions)]
+        {
+            for (idx, link) in self.parents[..watermark].iter().enumerate() {
+                if let Some(raw_link) = link {
+                    let parent_idx = raw_link.unpack().parent.index();
+                    assert!(
+                        parent_idx < watermark,
+                        "parser_truncate({watermark}) would leave node {idx} pointing to truncated parent {parent_idx}"
+                    );
+                }
+            }
+        }
+        self.slots.truncate(watermark);
+        self.parents.truncate(watermark);
+        self.live_count = watermark;
     }
 
     /// Return the main root node of the AST.

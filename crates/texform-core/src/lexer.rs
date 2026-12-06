@@ -409,12 +409,75 @@ fn scan_next<'src>(
     }
 }
 
+/// Unwind-safe RAII lease borrowing a reusable `Vec<Token<'static>>` allocation
+/// for a shorter source lifetime `'src`.
+///
+/// The backing vector is always empty before the lease starts and cleared
+/// before returning to the owner on drop, so no `'src` reference can ever
+/// outlive its borrow.
+pub(crate) struct TokenBufLease<'a, 'src> {
+    owner: &'a mut Vec<Token<'static>>,
+    tokens: std::mem::ManuallyDrop<Vec<Token<'src>>>,
+}
+
+impl<'a, 'src> TokenBufLease<'a, 'src> {
+    #[inline]
+    fn checkout(owner: &'a mut Vec<Token<'static>>) -> Self {
+        debug_assert!(owner.is_empty());
+        owner.clear();
+        let raw = std::mem::take(owner);
+        let mut raw = std::mem::ManuallyDrop::new(raw);
+        let ptr = raw.as_mut_ptr();
+        let cap = raw.capacity();
+        // SAFETY: `Token<'static>` and `Token<'src>` are the same type differing
+        // only in lifetime, with identical size/align. `len == 0` so no elements
+        // are alive during the lifetime rebind.
+        let tokens = unsafe { Vec::from_raw_parts(ptr.cast::<Token<'src>>(), 0, cap) };
+        Self {
+            owner,
+            tokens: std::mem::ManuallyDrop::new(tokens),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[Token<'src>] {
+        &self.tokens
+    }
+}
+
+impl Drop for TokenBufLease<'_, '_> {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: `self.tokens` is taken once here in `Drop`. Clearing first
+        // guarantees `len == 0` so no `'src` reference survives rebinding to
+        // `'static`.
+        let mut tokens = unsafe { std::mem::ManuallyDrop::take(&mut self.tokens) };
+        tokens.clear();
+        let mut tokens = std::mem::ManuallyDrop::new(tokens);
+        let ptr = tokens.as_mut_ptr();
+        let cap = tokens.capacity();
+        *self.owner = unsafe { Vec::from_raw_parts(ptr.cast::<Token<'static>>(), 0, cap) };
+    }
+}
+
 /// Lex the whole source, reporting the first untokenizable character.
 pub(crate) fn lex_source(src: &str) -> Result<TokenStream<'_>, ParseDiagnostic> {
     let mut tokens = Vec::new();
     let mut spans = Vec::new();
     lex_source_into_vecs(src, &mut tokens, &mut spans)?;
     Ok(TokenStream { tokens, spans })
+}
+
+/// Lex `src` reusing caller-owned `token_buf` and `spans` allocations with
+/// zero per-formula heap allocations once warmed up.
+pub(crate) fn lex_source_into_reusing<'a, 'src>(
+    src: &'src str,
+    token_buf: &'a mut Vec<Token<'static>>,
+    spans: &mut Vec<Span>,
+) -> Result<TokenBufLease<'a, 'src>, ParseDiagnostic> {
+    let mut lease = TokenBufLease::checkout(token_buf);
+    lex_source_into_vecs(src, &mut lease.tokens, spans)?;
+    Ok(lease)
 }
 
 #[cold]
