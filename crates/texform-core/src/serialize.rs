@@ -33,8 +33,9 @@
 //! The serializer never repairs spacing with a post-pass string replacement.
 
 use crate::{argument_delimiters::ContentBoundary, lexer::Token};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use std::{cell::RefCell, collections::HashMap, ops::Range};
+use std::{cell::RefCell, ops::Range};
 
 use crate::ast::{
     Argument, ArgumentKind, ArgumentSlot, ArgumentValue, Ast, ContentMode, Delimiter, GroupKind,
@@ -49,7 +50,7 @@ pub fn serialize(ast: &Ast) -> String {
 
 /// Serialize an AST to LaTeX with explicit style options.
 pub fn serialize_with(ast: &Ast, options: &SerializeOptions) -> String {
-    let protection = RefCell::new(HashMap::new());
+    let protection = RefCell::new(None);
     let settings = options.style.settings();
     let mut serializer = Serializer::new(ast, &settings, NoopRecorder, &protection);
     serializer.serialize_root();
@@ -63,7 +64,7 @@ pub fn serialize_fragmented(ast: &Ast) -> FragmentedLatex {
 
 /// Serialize an AST to LaTeX and typed output fragments with explicit options.
 pub fn serialize_fragmented_with(ast: &Ast, options: &SerializeOptions) -> FragmentedLatex {
-    let protection = RefCell::new(HashMap::new());
+    let protection = RefCell::new(None);
     let settings = options.style.settings();
     let mut serializer = Serializer::new(
         ast,
@@ -515,10 +516,13 @@ impl<R: Recorder> AtomWriter<R> {
         boundary: BoundaryPolicy,
         options: &StyleSettings,
     ) {
-        if self.should_insert_space(modes.spacing, spacing_kind, r"\", boundary, options) {
+        let need_space =
+            self.should_insert_space(modes.spacing, spacing_kind, b'\\', boundary, options);
+        self.unbraced_script = false;
+        self.output.reserve(suffix.len() + 2);
+        if need_space {
             self.output.push(' ');
         }
-        self.unbraced_script = false;
         let start = self.output.len();
         self.output.push('\\');
         self.output.push_str(suffix);
@@ -603,7 +607,13 @@ impl<R: Recorder> AtomWriter<R> {
         if text.is_empty() {
             return;
         }
-        if self.should_insert_space(modes.spacing, spacing_kind, text, boundary, options) {
+        if self.should_insert_space(
+            modes.spacing,
+            spacing_kind,
+            text.as_bytes()[0],
+            boundary,
+            options,
+        ) {
             self.output.push(' ');
         }
         self.unbraced_script = false;
@@ -689,7 +699,7 @@ impl<R: Recorder> AtomWriter<R> {
         &self,
         mode: ContentMode,
         next: AtomKind,
-        next_text: &str,
+        first_byte: u8,
         boundary: BoundaryPolicy,
         options: &StyleSettings,
     ) -> bool {
@@ -697,8 +707,8 @@ impl<R: Recorder> AtomWriter<R> {
             return false;
         };
 
-        if self.needs_control_word_separator(next_text)
-            || self.needs_sibling_argument_separator(mode, next, next_text)
+        if self.needs_control_word_separator(first_byte)
+            || self.needs_sibling_argument_separator(mode, next, first_byte)
         {
             return true;
         }
@@ -706,10 +716,7 @@ impl<R: Recorder> AtomWriter<R> {
         if !options.optional_space {
             return self.unbraced_script
                 && matches!(mode, ContentMode::Math)
-                && next_text
-                    .as_bytes()
-                    .first()
-                    .is_some_and(u8::is_ascii_alphanumeric);
+                && first_byte.is_ascii_alphanumeric();
         }
 
         if matches!(boundary, BoundaryPolicy::SuppressOptionalSpace) {
@@ -733,7 +740,7 @@ impl<R: Recorder> AtomWriter<R> {
         }
     }
 
-    /// `true` when `next_text` would extend an unterminated ASCII control word.
+    /// `true` when `first_byte` would extend an unterminated ASCII control word.
     ///
     /// The lexer treats `\` plus consecutive ASCII letters as one control word
     /// and `\` plus a single other character as a finished control symbol.
@@ -742,12 +749,8 @@ impl<R: Recorder> AtomWriter<R> {
     /// appends (empty-group padding) show up here
     /// without a second scan of the output.
     #[inline]
-    fn needs_control_word_separator(&self, next_text: &str) -> bool {
-        let continues = next_text
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphabetic);
-        continues && self.ends_unterminated_control_word()
+    fn needs_control_word_separator(&self, first_byte: u8) -> bool {
+        first_byte.is_ascii_alphabetic() && self.ends_unterminated_control_word()
     }
 
     /// A control-sequence atom always starts with `\`, so its last byte
@@ -798,12 +801,43 @@ impl<R: Recorder> AtomWriter<R> {
         &self,
         mode: ContentMode,
         next: AtomKind,
-        next_text: &str,
+        first_byte: u8,
     ) -> bool {
         matches!(mode, ContentMode::Math)
             && matches!(self.previous, Some(AtomKind::ControlSequence))
             && !matches!(next, AtomKind::Brace | AtomKind::DelimiterToken)
-            && matches!(next_text.as_bytes().first(), Some(b'[' | b'*'))
+            && matches!(first_byte, b'[' | b'*')
+    }
+
+    /// Fast path for emitting a single unescaped ASCII byte atom.
+    #[inline(always)]
+    fn emit_ascii_byte(
+        &mut self,
+        mode: ContentMode,
+        kind: AtomKind,
+        byte: u8,
+        options: &StyleSettings,
+    ) {
+        debug_assert!(byte.is_ascii());
+        let need_space = self.should_insert_space(mode, kind, byte, BoundaryPolicy::Auto, options);
+        self.unbraced_script = false;
+        if need_space {
+            self.output.push(' ');
+        }
+        let start = self.output.len();
+        self.output.push(byte as char);
+        let end = self.output.len();
+        if R::ENABLED {
+            self.recorder.record(
+                &self.output,
+                start..end,
+                FragmentKind::Character,
+                FragmentRole::Leaf,
+                None,
+                mode,
+            );
+        }
+        self.previous = Some(kind);
     }
 
     fn finish(self) -> R::Output {
@@ -820,7 +854,7 @@ struct Serializer<'a, R> {
     ast: &'a Ast,
     options: &'a StyleSettings,
     writer: AtomWriter<R>,
-    protection: &'a RefCell<HashMap<NodeId, bool>>,
+    protection: &'a RefCell<Option<FxHashMap<NodeId, bool>>>,
 }
 
 impl<'a, R: Recorder> Serializer<'a, R> {
@@ -828,7 +862,7 @@ impl<'a, R: Recorder> Serializer<'a, R> {
         ast: &'a Ast,
         options: &'a StyleSettings,
         recorder: R,
-        protection: &'a RefCell<HashMap<NodeId, bool>>,
+        protection: &'a RefCell<Option<FxHashMap<NodeId, bool>>>,
     ) -> Self {
         // Spaced output averages ~3–4 bytes per AST node; pre-sizing avoids
         // repeated output-buffer reallocations for typical formulas.
@@ -848,7 +882,7 @@ impl<'a> Serializer<'a, NoopRecorder> {
     fn new_preview(
         ast: &'a Ast,
         options: &'a StyleSettings,
-        protection: &'a RefCell<HashMap<NodeId, bool>>,
+        protection: &'a RefCell<Option<FxHashMap<NodeId, bool>>>,
     ) -> Self {
         Self {
             ast,
@@ -1366,7 +1400,12 @@ impl<'a, R: Recorder> Serializer<'a, R> {
         };
         // Each node has one parent slot. Share its result with nested previews
         // so deeply nested optional arguments do not double the work per level.
-        if let Some(&protected) = self.protection.borrow().get(&child) {
+        if let Some(&protected) = self
+            .protection
+            .borrow()
+            .as_ref()
+            .and_then(|map| map.get(&child))
+        {
             return protected;
         }
         let mut preview = Serializer::new_preview(self.ast, self.options, self.protection);
@@ -1378,7 +1417,10 @@ impl<'a, R: Recorder> Serializer<'a, R> {
         let text = preview.finish();
         let protected = ContentBoundary::new(open, close)
             .needs_protection_iter(Token::lexer(&text).filter_map(Result::ok));
-        self.protection.borrow_mut().insert(child, protected);
+        self.protection
+            .borrow_mut()
+            .get_or_insert_with(FxHashMap::default)
+            .insert(child, protected);
         protected
     }
 
@@ -2244,6 +2286,7 @@ impl<'a, R: Recorder> Serializer<'a, R> {
 
     /// Emit a `Char` node — classified by mode and digit status
     /// depending on the surrounding mode so boundary rules apply correctly.
+    #[inline(always)]
     fn visit_char(&mut self, ch: char, mode: ContentMode) {
         let kind = if matches!(mode, ContentMode::Text) {
             AtomKind::TextChunk
@@ -2252,6 +2295,13 @@ impl<'a, R: Recorder> Serializer<'a, R> {
         } else {
             AtomKind::MathChar
         };
+        if ch.is_ascii() {
+            let b = ch as u8;
+            if !matches!(b, b'%' | b'$' | b'&' | b'#' | b'_' | b'{' | b'}') {
+                self.writer.emit_ascii_byte(mode, kind, b, self.options);
+                return;
+            }
+        }
         // `Char('&')` is always a literal ampersand; alignment tabs are
         // `Node::AlignmentTab`, so both modes escape the same set.
         let mut buf = [0u8; 4];
