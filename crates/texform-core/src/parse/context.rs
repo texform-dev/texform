@@ -18,9 +18,8 @@ use crate::knowledge::Catalog;
 pub use crate::knowledge::PackageLoadError;
 use crate::knowledge::default_package_names;
 
-use super::result::{ParseDiagnostic, ParseResult};
+use super::result::ParseResult;
 use crate::parse::ParseConfig;
-use texform_interface::syntax_node::SyntaxNode;
 
 /// A runtime-injectable definition that augments the knowledge base.
 ///
@@ -595,14 +594,16 @@ impl KnowledgeBase {
         super::parse_ast_complete_with_scratch(self, src, config, ContentMode::Math, scratch)
     }
 
-    /// Parse a LaTeX formula directly into a `SyntaxNode` without allocating a `Document`.
+    /// Parse a LaTeX formula directly into `scratch.ast`, returning `true` only
+    /// when parsing succeeds with zero diagnostics and no error nodes.
     #[doc(hidden)]
-    pub fn parse_syntax(
+    pub fn parse_ast_clean_with_scratch(
         &self,
         src: &str,
         config: &ParseConfig,
-    ) -> (Option<SyntaxNode>, Vec<ParseDiagnostic>) {
-        super::parse_syntax_with_context_mode(self, src, config, ContentMode::Math)
+        scratch: &mut super::ParseScratch,
+    ) -> bool {
+        super::parse_ast_clean_with_scratch(self, src, config, ContentMode::Math, scratch)
     }
 
     #[doc(hidden)]

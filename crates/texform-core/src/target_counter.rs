@@ -1,4 +1,4 @@
-//! Target occurrence counting for parsed TeXForm syntax trees.
+//! Target occurrence counting for parsed TeXForm ASTs.
 //!
 //! Counts occurrences of command, environment, and character targets by
 //! `(kind, content mode, name)`. Command-like nodes may contribute both command
@@ -9,8 +9,10 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use rustc_hash::FxHashMap;
-use texform_interface::syntax_node::{Argument, ArgumentValue, ContentMode, SyntaxNode};
+use texform_interface::syntax_node::ContentMode;
 use texform_knowledge::builtin::ALL_PACKAGES;
+
+use crate::ast::{ArgumentSlot, ArgumentValue, Ast, Node, NodeId};
 
 const FLAG_CMD: u8 = 1;
 const FLAG_CHAR: u8 = 2;
@@ -86,82 +88,88 @@ impl TargetCounter {
     }
 }
 
-/// Walk a `SyntaxNode` and accumulate target counts into `out`.
-pub fn count_node(node: &SyntaxNode, out: &mut TargetCounter) {
-    visit_node_targets(node, |kind, mode, name| {
+/// Walk an [`Ast`] and accumulate target counts into `out`.
+pub fn count_ast(ast: &Ast, out: &mut TargetCounter) {
+    visit_ast_targets(ast, |kind, mode, name| {
         out.bump(kind, mode, name);
     });
 }
 
-/// Walk a `SyntaxNode` and invoke `on_target` for each `(kind, mode, name)` occurrence
+/// Walk an [`Ast`] and invoke `on_target` for each `(kind, mode, name)` occurrence
 /// without allocating intermediate `String` keys.
-pub fn visit_node_targets<'a, F>(node: &'a SyntaxNode, mut on_target: F)
+pub fn visit_ast_targets<'a, F>(ast: &'a Ast, mut on_target: F)
 where
     F: FnMut(TargetKind, ContentMode, &'a str),
 {
+    if !ast.may_have_command_like() {
+        return;
+    }
     let flags_table = builtin_cmd_like_flags();
-    visit_node_in_mode(node, ContentMode::Math, flags_table, &mut on_target);
+    visit_node_in_mode(
+        ast,
+        ast.root(),
+        ContentMode::Math,
+        flags_table,
+        &mut on_target,
+    );
 }
 
 fn visit_node_in_mode<'a, F>(
-    node: &'a SyntaxNode,
+    ast: &'a Ast,
+    id: NodeId,
     inherited_mode: ContentMode,
     flags_table: &FxHashMap<&'static str, u8>,
     on_target: &mut F,
 ) where
     F: FnMut(TargetKind, ContentMode, &'a str),
 {
-    match node {
-        SyntaxNode::Root { mode, children } | SyntaxNode::Group { mode, children, .. } => {
-            for child in children {
-                visit_node_in_mode(child, *mode, flags_table, on_target);
+    match ast.node(id) {
+        Node::Root { mode, children } | Node::Group { mode, children, .. } => {
+            for &child in children {
+                visit_node_in_mode(ast, child, *mode, flags_table, on_target);
             }
         }
-        SyntaxNode::Command { name, args, .. } => {
-            emit_cmd_like(flags_table, inherited_mode, name, on_target);
-            visit_args(args, flags_table, on_target);
+        Node::Command { name, args, .. } | Node::Declarative { name, args } => {
+            emit_cmd_like(flags_table, inherited_mode, name.as_str(), on_target);
+            visit_args(ast, args, flags_table, on_target);
         }
-        SyntaxNode::Infix {
+        Node::Infix {
             name,
             args,
             left,
             right,
         } => {
-            emit_cmd_like(flags_table, inherited_mode, name, on_target);
-            visit_args(args, flags_table, on_target);
-            visit_node_in_mode(left, inherited_mode, flags_table, on_target);
-            visit_node_in_mode(right, inherited_mode, flags_table, on_target);
+            emit_cmd_like(flags_table, inherited_mode, name.as_str(), on_target);
+            visit_args(ast, args.as_slice(), flags_table, on_target);
+            visit_node_in_mode(ast, *left, inherited_mode, flags_table, on_target);
+            visit_node_in_mode(ast, *right, inherited_mode, flags_table, on_target);
         }
-        SyntaxNode::Declarative { name, args } => {
-            emit_cmd_like(flags_table, inherited_mode, name, on_target);
-            visit_args(args, flags_table, on_target);
-        }
-        SyntaxNode::Environment {
+        Node::Environment {
             name, args, body, ..
         } => {
-            on_target(TargetKind::Env, inherited_mode, name);
-            visit_args(args, flags_table, on_target);
-            visit_node_in_mode(body, inherited_mode, flags_table, on_target);
+            on_target(TargetKind::Env, inherited_mode, name.as_str());
+            visit_args(ast, args, flags_table, on_target);
+            visit_node_in_mode(ast, *body, inherited_mode, flags_table, on_target);
         }
-        SyntaxNode::Scripted {
+        Node::Scripted {
             base,
             subscript,
             superscript,
         } => {
-            visit_node_in_mode(base, inherited_mode, flags_table, on_target);
+            visit_node_in_mode(ast, *base, inherited_mode, flags_table, on_target);
             if let Some(sub) = subscript {
-                visit_node_in_mode(sub, inherited_mode, flags_table, on_target);
+                visit_node_in_mode(ast, *sub, inherited_mode, flags_table, on_target);
             }
             if let Some(sup) = superscript {
-                visit_node_in_mode(sup, inherited_mode, flags_table, on_target);
+                visit_node_in_mode(ast, *sup, inherited_mode, flags_table, on_target);
             }
         }
-        SyntaxNode::Prime { .. }
-        | SyntaxNode::Text(_)
-        | SyntaxNode::Char(_)
-        | SyntaxNode::ActiveSpace
-        | SyntaxNode::AlignmentTab
-        | SyntaxNode::Error { .. } => {}
+        Node::Prime { .. }
+        | Node::Text(_)
+        | Node::Char(_)
+        | Node::ActiveSpace
+        | Node::AlignmentTab
+        | Node::Error { .. } => {}
     }
 }
 
@@ -187,7 +195,8 @@ fn emit_cmd_like<'a, F>(
 }
 
 fn visit_args<'a, F>(
-    args: &'a [Option<Argument>],
+    ast: &'a Ast,
+    args: &'a [ArgumentSlot],
     flags_table: &FxHashMap<&'static str, u8>,
     on_target: &mut F,
 ) where
@@ -197,10 +206,10 @@ fn visit_args<'a, F>(
         let Some(arg) = slot else { continue };
         match &arg.value {
             ArgumentValue::MathContent(node) | ArgumentValue::OperatorNameContent(node) => {
-                visit_node_in_mode(node, ContentMode::Math, flags_table, on_target);
+                visit_node_in_mode(ast, *node, ContentMode::Math, flags_table, on_target);
             }
             ArgumentValue::TextContent(node) => {
-                visit_node_in_mode(node, ContentMode::Text, flags_table, on_target);
+                visit_node_in_mode(ast, *node, ContentMode::Text, flags_table, on_target);
             }
             ArgumentValue::Delimiter(_)
             | ArgumentValue::CSName(_)
@@ -220,13 +229,15 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::parse::{ParseConfig, ParseContext};
+    use crate::parse::{ParseConfig, ParseContext, ParseScratch};
 
     fn count(src: &str) -> HashMap<String, u32> {
-        let output = ParseContext::shared().parse(src, &ParseConfig::default());
-        let document = output.document().expect("parse result");
+        let mut scratch = ParseScratch::default();
+        ParseContext::shared()
+            .parse_ast_complete_with_scratch(src, &ParseConfig::default(), &mut scratch)
+            .expect("parse result");
         let mut counter = TargetCounter::default();
-        count_node(&document.to_syntax(), &mut counter);
+        count_ast(&scratch.ast, &mut counter);
         counter.logical_counts()
     }
 

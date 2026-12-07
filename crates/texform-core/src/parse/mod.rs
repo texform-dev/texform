@@ -13,7 +13,6 @@ use crate::lexer::{lex_source, lex_source_into_reusing};
 use crate::parse::cursor::Cursor;
 use crate::parse::diagnostics::finish_diagnostics;
 use crate::parse::parser::TokenParser;
-use texform_interface::syntax_node::SyntaxNode;
 
 #[doc(hidden)]
 pub use parser::ParseScratch;
@@ -66,8 +65,31 @@ pub(crate) fn parse_with_context_mode(
     }
 }
 
-/// Fast path for `TransformEngine::normalize` reusing caller-owned scratch
-/// buffers for lexing and parsing.
+fn parse_ast_into_scratch(
+    ctx: &ParseContext,
+    src: &str,
+    config: &ParseConfig,
+    mode: ContentMode,
+    scratch: &mut ParseScratch,
+) -> Result<(bool, bool), ParseDiagnostic> {
+    let tokens = lex_source_into_reusing(src, &mut scratch.tokens, &mut scratch.spans)?;
+    let cursor = Cursor::new(tokens.as_slice(), &scratch.spans, src.len());
+    let mut parser = TokenParser::new_with_scratch(
+        cursor,
+        src,
+        ctx,
+        config,
+        mode,
+        &mut scratch.ast,
+        &mut scratch.buffers,
+    );
+    let ok = parser.parse_root(mode).is_ok();
+    let has_errors = parser.finish_into_scratch(&mut scratch.ast, &mut scratch.buffers);
+    Ok((ok, has_errors))
+}
+
+/// Fast path for `TransformEngine::normalize` and corpus analysis reusing
+/// caller-owned scratch buffers for lexing and parsing.
 ///
 /// On success, the parsed AST is stored in `scratch.ast`. On failure, falls
 /// back to the full document parse so [`ParseError::document`] keeps spans.
@@ -78,30 +100,14 @@ pub(crate) fn parse_ast_complete_with_scratch(
     mode: ContentMode,
     scratch: &mut ParseScratch,
 ) -> Result<(), ParseError> {
-    let tokens = match lex_source_into_reusing(src, &mut scratch.tokens, &mut scratch.spans) {
-        Ok(tokens) => tokens,
+    let (ok, has_errors) = match parse_ast_into_scratch(ctx, src, config, mode, scratch) {
+        Ok(outcome) => outcome,
         Err(diag) => {
             return Err(ParseError {
                 diagnostics: vec![diag],
                 document: None,
             });
         }
-    };
-
-    let (ok, has_errors) = {
-        let cursor = Cursor::new(tokens.as_slice(), &scratch.spans, src.len());
-        let mut parser = TokenParser::new_with_scratch(
-            cursor,
-            src,
-            ctx,
-            config,
-            mode,
-            &mut scratch.ast,
-            &mut scratch.buffers,
-        );
-        let ok = parser.parse_root(mode).is_ok();
-        let has_errors = parser.finish_into_scratch(&mut scratch.ast, &mut scratch.buffers);
-        (ok, has_errors)
     };
     if !ok {
         return Err(ParseError {
@@ -126,25 +132,26 @@ pub(crate) fn parse_ast_complete_with_scratch(
     }
 }
 
-/// Parse `src` in `mode` directly to a `SyntaxNode` without building a `Document`
-/// or span map. Intended for read-only corpus analysis tools.
-pub(crate) fn parse_syntax_with_context_mode(
+/// Parse `src` in `mode` directly into `scratch.ast`, returning `true` only
+/// when parsing succeeds with zero diagnostics and no error nodes.
+///
+/// Intended for read-only corpus analysis tools that skip any formula with
+/// diagnostics and do not need spans or formatted diagnostic objects.
+pub(crate) fn parse_ast_clean_with_scratch(
     ctx: &ParseContext,
     src: &str,
     config: &ParseConfig,
     mode: ContentMode,
-) -> (Option<SyntaxNode>, Vec<ParseDiagnostic>) {
-    let stream = match lex_source(src) {
-        Ok(stream) => stream,
-        Err(diag) => return (None, vec![diag]),
+    scratch: &mut ParseScratch,
+) -> bool {
+    let Ok((ok, has_errors)) = parse_ast_into_scratch(ctx, src, config, mode, scratch) else {
+        return false;
     };
-
-    let cursor = Cursor::from_stream(&stream, src.len());
-    let mut parser = TokenParser::new_with_mode(cursor, src, ctx, config, mode, false);
-    let ok = parser.parse_root(mode).is_ok();
-    let (ast, _, _, raw_diagnostics) = parser.into_parts();
-    let diagnostics = finish_diagnostics(raw_diagnostics);
-    let syntax = ok.then(|| ast.to_syntax_root());
-
-    (syntax, diagnostics)
+    let clean = ok && !has_errors && scratch.buffers.diagnostics.is_empty();
+    scratch.buffers.diagnostics.clear();
+    if clean {
+        #[cfg(debug_assertions)]
+        scratch.ast.assert_invariants();
+    }
+    clean
 }

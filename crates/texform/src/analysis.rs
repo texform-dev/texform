@@ -4,7 +4,8 @@
 //! returning an editable tree. They are the building blocks behind data-product
 //! tooling that summarizes large LaTeX corpora.
 
-use texform_core::target_counter::{TargetCounter, count_node};
+use texform_core::parse::{ParseConfig, ParseScratch};
+use texform_core::target_counter::{TargetCounter, count_ast};
 
 /// Count normalization targets in a formula, using the parser's default config.
 ///
@@ -36,7 +37,7 @@ pub fn count_targets(
     parser: &crate::Parser,
     src: &str,
 ) -> Result<serde_json::Value, crate::ParseError> {
-    count_targets_from_output(parser.parse(src))
+    count_targets_with(parser, src, parser.default_parse_config())
 }
 
 /// Count normalization targets in a formula with an explicit parse config.
@@ -51,17 +52,14 @@ pub fn count_targets(
 pub fn count_targets_with(
     parser: &crate::Parser,
     src: &str,
-    config: &texform_core::parse::ParseConfig,
+    config: &ParseConfig,
 ) -> Result<serde_json::Value, crate::ParseError> {
-    count_targets_from_output(parser.parse_with(src, config))
-}
-
-fn count_targets_from_output(
-    output: crate::ParseResult,
-) -> Result<serde_json::Value, crate::ParseError> {
-    let (document, _) = output.try_into_document()?;
+    let mut scratch = ParseScratch::default();
+    parser
+        .inner()
+        .parse_ast_complete_with_scratch(src, config, &mut scratch)?;
     let mut counter = TargetCounter::default();
-    count_node(&document.to_syntax(), &mut counter);
+    count_ast(&scratch.ast, &mut counter);
     Ok(counter
         .logical_counts()
         .into_iter()

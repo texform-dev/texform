@@ -24,7 +24,7 @@ use std::process::{Command, ExitCode};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
-use texform_core::parse::{ParseConfig, ParseContext};
+use texform_core::parse::{ParseConfig, ParseContext, ParseScratch};
 use texform_regression::dump::{
     CounterFileMetadata, ParquetRowWriter, RowBuffer, parquet_fingerprint, utc_iso8601_now,
 };
@@ -456,9 +456,10 @@ fn run_direct(
     // initialization cost showing up in the per-chunk timing breakdown).
     let config = ParseConfig::default();
     let parse_ctx = ParseContext::shared();
-    if let (Some(syntax), _) = parse_ctx.parse_syntax(r"\frac{a}{b}", &config) {
+    let mut seq_scratch = ParseScratch::default();
+    if parse_ctx.parse_ast_clean_with_scratch(r"\frac{a}{b}", &config, &mut seq_scratch) {
         let mut warmup = RowBuffer::new();
-        warmup.extend_from_syntax(0, &syntax);
+        warmup.extend_from_ast(0, &seq_scratch.ast);
     }
 
     let worker_threads = args.threads.unwrap_or_else(|| {
@@ -500,16 +501,11 @@ fn run_direct(
             // Sequential fast path: avoids Rayon thread-pool startup, per-batch barriers,
             // and RowBuffer merges when the parent process already runs chunks in parallel.
             for &(formula_row, formula) in records {
-                let (syntax, diagnostics) = parse_ctx.parse_syntax(formula, &config);
-                if !diagnostics.is_empty() {
+                if !parse_ctx.parse_ast_clean_with_scratch(formula, &config, &mut seq_scratch) {
                     skipped_parse += 1;
                     continue;
                 }
-                let Some(syntax) = syntax else {
-                    skipped_parse += 1;
-                    continue;
-                };
-                if dataset_buf.extend_from_syntax(formula_row, &syntax) {
+                if dataset_buf.extend_from_ast(formula_row, &seq_scratch.ast) {
                     emitted += 1;
                 } else {
                     skipped_empty += 1;
@@ -520,22 +516,31 @@ fn run_direct(
                 records
                     .par_iter()
                     .fold(
-                        || (RowBuffer::new(), 0_usize, 0_usize, 0_usize),
-                        |(mut buf, e, sp, se), &(formula_row, formula)| {
-                            let (syntax, diagnostics) = parse_ctx.parse_syntax(formula, &config);
-                            if !diagnostics.is_empty() {
-                                return (buf, e, sp + 1, se);
+                        || {
+                            (
+                                RowBuffer::new(),
+                                ParseScratch::default(),
+                                0_usize,
+                                0_usize,
+                                0_usize,
+                            )
+                        },
+                        |(mut buf, mut scratch, e, sp, se), &(formula_row, formula)| {
+                            if !parse_ctx.parse_ast_clean_with_scratch(
+                                formula,
+                                &config,
+                                &mut scratch,
+                            ) {
+                                return (buf, scratch, e, sp + 1, se);
                             }
-                            let Some(syntax) = syntax else {
-                                return (buf, e, sp + 1, se);
-                            };
-                            if buf.extend_from_syntax(formula_row, &syntax) {
-                                (buf, e + 1, sp, se)
+                            if buf.extend_from_ast(formula_row, &scratch.ast) {
+                                (buf, scratch, e + 1, sp, se)
                             } else {
-                                (buf, e, sp, se + 1)
+                                (buf, scratch, e, sp, se + 1)
                             }
                         },
                     )
+                    .map(|(buf, _scratch, e, sp, se)| (buf, e, sp, se))
                     .reduce(
                         || (RowBuffer::new(), 0_usize, 0_usize, 0_usize),
                         |(mut a, ea, pa, ema), (b, eb, pb, emb)| {

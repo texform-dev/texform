@@ -1,6 +1,6 @@
 //! Counter aggregation for corpus target-frequency analysis.
 //!
-//! Walks a parsed `SyntaxNode` and counts occurrences of each `(kind, mode, name)`
+//! Walks a parsed [`Ast`] and counts occurrences of each `(kind, mode, name)`
 //! tuple where `kind` is "cmd", "env", or "char". Command-like nodes
 //! contribute as command or character targets according to the builtin specs;
 //! environment nodes contribute as environment targets.
@@ -19,11 +19,12 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
 use rustc_hash::FxHashMap;
-use texform_interface::syntax_node::{ContentMode, SyntaxNode};
+use texform_core::ast::Ast;
+use texform_interface::syntax_node::ContentMode;
 
 pub use texform_core::target_counter::{
-    TargetCounter as FormulaCounter, TargetCounterKey, TargetKind as Kind, count_node,
-    visit_node_targets,
+    TargetCounter as FormulaCounter, TargetCounterKey, TargetKind as Kind, count_ast,
+    visit_ast_targets,
 };
 
 pub const COUNTER_MAP_SCHEMA_VERSION: &str = "2";
@@ -259,7 +260,7 @@ fn mode_str(mode: ContentMode) -> &'static str {
 
 /// Append-only row buffer used by the dump bin. `formula_row` is the 0-based physical
 /// row index in the source corpus parquet; target entries come from a `FormulaCounter`
-/// or directly from a parsed `SyntaxNode`.
+/// or directly from a parsed [`Ast`].
 pub struct RowBuffer {
     formula_row: Vec<u32>,
     name: StringBuilder,
@@ -326,17 +327,17 @@ impl RowBuffer {
         }
     }
 
-    /// Count targets in `node` and append them directly without allocating per-target
+    /// Count targets in `ast` and append them directly without allocating per-target
     /// `String` keys or a temporary `HashMap` for the common small-formula case.
     /// Returns `true` when at least one target row was appended.
-    pub fn extend_from_syntax(&mut self, formula_row: u32, node: &SyntaxNode) -> bool {
+    pub fn extend_from_ast(&mut self, formula_row: u32, ast: &Ast) -> bool {
         const SMALL_CAP: usize = 16;
         let mut small: [(Kind, ContentMode, &str, u32); SMALL_CAP] =
             [(Kind::Cmd, ContentMode::Math, "", 0); SMALL_CAP];
         let mut small_len = 0_usize;
         let mut overflow: Option<FxHashMap<(Kind, ContentMode, &str), u32>> = None;
 
-        visit_node_targets(node, |kind, mode, name| {
+        visit_ast_targets(ast, |kind, mode, name| {
             if let Some(map) = overflow.as_mut() {
                 *map.entry((kind, mode, name)).or_insert(0) += 1;
                 return;
@@ -504,13 +505,12 @@ mod tests {
     }
 
     fn count_formula(src: &str) -> FormulaCounter {
-        let output = ParseContext::shared().parse(src, &ParseConfig::default());
-        let result = output
-            .try_into_document()
-            .expect("parser returned no result")
-            .0;
+        let mut scratch = texform_core::parse::ParseScratch::default();
+        ParseContext::shared()
+            .parse_ast_complete_with_scratch(src, &ParseConfig::default(), &mut scratch)
+            .expect("parser returned no result");
         let mut counter = FormulaCounter::default();
-        count_node(&result.to_syntax(), &mut counter);
+        count_ast(&scratch.ast, &mut counter);
         counter
     }
 
@@ -637,24 +637,27 @@ mod tests {
     }
 
     #[test]
-    fn row_buffer_extend_from_syntax_matches_counter_including_overflow() {
+    fn row_buffer_extend_from_ast_matches_counter_including_overflow() {
         use arrow_array::cast::AsArray;
         use arrow_array::types::UInt32Type;
         use std::collections::BTreeMap;
 
         // >16 distinct commands to exercise the small-buffer -> FxHashMap spill path.
         let src = r"\alpha + \beta + \gamma + \delta + \epsilon + \zeta + \eta + \theta + \iota + \kappa + \lambda + \mu + \nu + \xi + \pi + \rho + \sigma + \tau + \alpha + \frac{a}{b}";
-        let (syntax, diags) = ParseContext::shared().parse_syntax(src, &ParseConfig::default());
-        assert!(diags.is_empty());
-        let syntax = syntax.expect("parsed syntax");
+        let mut scratch = texform_core::parse::ParseScratch::default();
+        assert!(ParseContext::shared().parse_ast_clean_with_scratch(
+            src,
+            &ParseConfig::default(),
+            &mut scratch
+        ));
 
         let mut counter = FormulaCounter::default();
-        count_node(&syntax, &mut counter);
+        count_ast(&scratch.ast, &mut counter);
         let mut from_counter = RowBuffer::new();
         from_counter.extend_from_counter(9, &counter);
 
-        let mut from_syntax = RowBuffer::new();
-        assert!(from_syntax.extend_from_syntax(9, &syntax));
+        let mut from_ast = RowBuffer::new();
+        assert!(from_ast.extend_from_ast(9, &scratch.ast));
 
         let extract = |buf: RowBuffer| {
             let batch = buf.into_record_batch().unwrap();
@@ -678,7 +681,7 @@ mod tests {
             out
         };
 
-        assert_eq!(extract(from_syntax), extract(from_counter));
+        assert_eq!(extract(from_ast), extract(from_counter));
     }
 
     #[test]
