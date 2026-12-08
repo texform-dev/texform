@@ -14,8 +14,8 @@
 
 use texform_knowledge::builtin::base;
 
-use super::helpers::drop_layout_hint;
-use crate::rewrite::rule::{RuleConsumes, RuleEffect, RuleProduces};
+use crate::rewrite::helpers::drop_prefix_command;
+use crate::rewrite::rule::{RuleConsumes, RuleProduces};
 use crate::rewrite::{cmd_targets, define_rule};
 
 define_rule! {
@@ -33,13 +33,7 @@ define_rule! {
             targets: &[],
         },
         apply(rule, cx, node_id) {
-            let Some(command) = cx.match_command(node_id, &base::cmd::ALLOWBREAK) else {
-                return Ok(RuleEffect::Skipped);
-            };
-            cx.for_rule(Self::KEY).expect_no_args(command.args, "\\allowbreak")?;
-
-            drop_layout_hint(cx.ast, node_id);
-            Ok(RuleEffect::Applied)
+            drop_prefix_command(cx, Self::KEY, node_id, &base::cmd::ALLOWBREAK)
         }
     }
 }

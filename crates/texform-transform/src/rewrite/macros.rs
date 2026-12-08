@@ -1,10 +1,10 @@
 //! Authoring macros for builtin transform rules.
 //!
 //! External rule authors only interact with two entry points:
-//! [`define_rule!`] for general rules and [`alias_rule!`] for simple prefix
-//! command canonicalization. The `@with_meta_init`, `@impl_bind`, and `@impl`
-//! arms below are internal dispatch details used to keep the user-facing forms
-//! small without duplicating expansion logic.
+//! [`define_rule!`] for general rules and [`alias_rule!`] for prefix command,
+//! character, and environment canonicalization. The `@with_meta_init` and
+//! `@impl_bind` arms below are internal dispatch details used to keep the
+//! user-facing forms small without duplicating expansion logic.
 
 macro_rules! define_rule {
     (
@@ -41,36 +41,6 @@ macro_rules! define_rule {
         );
     };
     (
-        $(#[$attr:meta])*
-        pub static $static_name:ident : $rule_ty:ident {
-            key: $package:ident / $name:literal,
-            level: $level:ident,
-            summary: $summary:expr,
-            enabled_by_packages: [$($enabled_package:ident),+ $(,)?],
-            triggers: $triggers:expr,
-            consumes: $consumes:expr,
-            produces: $produces:expr,
-            apply_fn: $apply_fn:path
-        }
-    ) => {
-        $crate::rewrite::define_rule!(
-            @impl
-            [$($attr,)*],
-            $static_name,
-            $rule_ty,
-            $package,
-            $name,
-            $level,
-            $summary,
-            [$($enabled_package),+],
-            $triggers,
-            $consumes,
-            $produces,
-            {},
-            @apply_fn $apply_fn
-        );
-    };
-    (
         @with_meta_init
         $(#[$attr:meta])*
         pub static $static_name:ident : $rule_ty:ident {
@@ -103,38 +73,6 @@ macro_rules! define_rule {
             $rule,
             ($cx, $node_id),
             $body
-        );
-    };
-    (
-        @with_meta_init
-        $(#[$attr:meta])*
-        pub static $static_name:ident : $rule_ty:ident {
-            key: $package:ident / $name:literal,
-            level: $level:ident,
-            summary: $summary:expr,
-            enabled_by_packages: [$($enabled_package:ident),+ $(,)?],
-            triggers: $triggers:expr,
-            consumes: $consumes:expr,
-            produces: $produces:expr,
-            meta_init $meta_init:block,
-            apply_fn: $apply_fn:path
-        }
-    ) => {
-        $crate::rewrite::define_rule!(
-            @impl
-            [$($attr,)*],
-            $static_name,
-            $rule_ty,
-            $package,
-            $name,
-            $level,
-            $summary,
-            [$($enabled_package),+],
-            $triggers,
-            $consumes,
-            $produces,
-            $meta_init,
-            @apply_fn $apply_fn
         );
     };
     (
@@ -198,60 +136,6 @@ macro_rules! define_rule {
             }
         }
     };
-    (
-        @impl
-        [$($attr:meta,)*],
-        $static_name:ident,
-        $rule_ty:ident,
-        $package:ident,
-        $name:literal,
-        $level:ident,
-        $summary:expr,
-        [$($enabled_package:ident),+],
-        $triggers:expr,
-        $consumes:expr,
-        $produces:expr,
-        $meta_init:block,
-        @apply_fn $apply_fn:path
-    ) => {
-        $(#[$attr])*
-        pub struct $rule_ty;
-
-        pub static $static_name: $rule_ty = $rule_ty;
-
-        impl $rule_ty {
-            pub const KEY: $crate::rewrite::RuleKey = $crate::rewrite::RuleKey {
-                package: $crate::rewrite::PackageName::$package,
-                name: $name,
-            };
-        }
-
-        impl $crate::rewrite::RewriteRule for $rule_ty {
-            fn meta(&self) -> &'static $crate::rewrite::RuleMeta {
-                $meta_init
-                static META: $crate::rewrite::RuleMeta = $crate::rewrite::RuleMeta {
-                    key: $rule_ty::KEY,
-                    enabled_by_packages: &[
-                        $($crate::rewrite::PackageName::$enabled_package),+
-                    ],
-                    level: $crate::rewrite::RuleLevel::$level,
-                    summary: $summary,
-                    triggers: $triggers,
-                    consumes: $consumes,
-                    produces: $produces,
-                };
-                &META
-            }
-
-            fn apply(
-                &self,
-                cx: &mut $crate::rewrite::rule_context::RuleContext<'_>,
-                node_id: $crate::ast::NodeId,
-            ) -> Result<$crate::rewrite::RuleEffect, $crate::rewrite::RuleError> {
-                $apply_fn(self, cx, node_id)
-            }
-        }
-    };
 }
 
 macro_rules! cmd_targets {
@@ -263,7 +147,6 @@ macro_rules! cmd_targets {
     };
 }
 
-#[allow(unused_macros)]
 macro_rules! env_targets {
     () => {
         &[] as &[$crate::rewrite::RuleTarget]
@@ -273,7 +156,6 @@ macro_rules! env_targets {
     };
 }
 
-#[allow(unused_macros)]
 macro_rules! char_targets {
     () => {
         &[] as &[$crate::rewrite::RuleTarget]
@@ -323,6 +205,104 @@ macro_rules! alias_rule {
                 apply(_rule, cx, node_id) {
                     $crate::rewrite::macro_support::rename_prefix_command_alias(
                         cx,
+                        node_id,
+                        $canonical,
+                        &[$(($alias).name),+],
+                    )
+                }
+            }
+        );
+    };
+    (
+        $(#[$attr:meta])*
+        pub static $static_name:ident : $rule_ty:ident {
+            key: $package:ident / $name:literal,
+            level: $level:ident,
+            summary: $summary:expr,
+            enabled_by_packages: [$($enabled_package:ident),+ $(,)?],
+            kind: char,
+            canonical: $canonical:expr,
+            aliases: [$($alias:expr),+ $(,)?],
+        }
+    ) => {
+        $crate::rewrite::define_rule!(
+            @with_meta_init
+            $(#[$attr])*
+            pub static $static_name: $rule_ty {
+                key: $package / $name,
+                level: $level,
+                summary: $summary,
+                enabled_by_packages: [$($enabled_package),+],
+                triggers: &[$($crate::rewrite::RuleTarget::Character($alias)),+],
+                consumes: $crate::rewrite::RuleConsumes {
+                    eliminates: &[$($crate::rewrite::RuleTarget::Character($alias)),+],
+                    touches: &[],
+                },
+                produces: $crate::rewrite::RuleProduces {
+                    targets: &[$crate::rewrite::RuleTarget::Character($canonical)],
+                },
+                meta_init {
+                    static ONCE: ::std::sync::Once = ::std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        $crate::rewrite::macro_support::debug_assert_character_alias_compatible(
+                            $canonical,
+                            &[$($alias),+],
+                        );
+                    });
+                },
+                apply(_rule, cx, node_id) {
+                    $crate::rewrite::macro_support::rename_character_alias(
+                        cx,
+                        Self::KEY,
+                        node_id,
+                        $canonical,
+                        &[$(($alias).name),+],
+                    )
+                }
+            }
+        );
+    };
+    (
+        $(#[$attr:meta])*
+        pub static $static_name:ident : $rule_ty:ident {
+            key: $package:ident / $name:literal,
+            level: $level:ident,
+            summary: $summary:expr,
+            enabled_by_packages: [$($enabled_package:ident),+ $(,)?],
+            kind: env,
+            canonical: $canonical:expr,
+            aliases: [$($alias:expr),+ $(,)?],
+        }
+    ) => {
+        $crate::rewrite::define_rule!(
+            @with_meta_init
+            $(#[$attr])*
+            pub static $static_name: $rule_ty {
+                key: $package / $name,
+                level: $level,
+                summary: $summary,
+                enabled_by_packages: [$($enabled_package),+],
+                triggers: &[$($crate::rewrite::RuleTarget::Environment($alias)),+],
+                consumes: $crate::rewrite::RuleConsumes {
+                    eliminates: &[$($crate::rewrite::RuleTarget::Environment($alias)),+],
+                    touches: &[],
+                },
+                produces: $crate::rewrite::RuleProduces {
+                    targets: &[$crate::rewrite::RuleTarget::Environment($canonical)],
+                },
+                meta_init {
+                    static ONCE: ::std::sync::Once = ::std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        $crate::rewrite::macro_support::debug_assert_environment_alias_compatible(
+                            $canonical,
+                            &[$($alias),+],
+                        );
+                    });
+                },
+                apply(_rule, cx, node_id) {
+                    $crate::rewrite::macro_support::rename_environment_alias(
+                        cx,
+                        Self::KEY,
                         node_id,
                         $canonical,
                         &[$(($alias).name),+],

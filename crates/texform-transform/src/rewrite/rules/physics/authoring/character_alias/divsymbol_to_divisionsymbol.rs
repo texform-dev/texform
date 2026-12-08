@@ -14,38 +14,17 @@
 
 use texform_knowledge::builtin::physics;
 
-use crate::ast::Node;
-use crate::rewrite::helpers::bare_command_node;
-use crate::rewrite::rule::{RuleConsumes, RuleEffect, RuleProduces};
-use crate::rewrite::{char_targets, define_rule};
+use crate::rewrite::alias_rule;
 
-define_rule! {
+alias_rule! {
     pub static DIVSYMBOL_TO_DIVISIONSYMBOL: DivsymbolToDivisionsymbolRule {
         key: Physics / "divsymbol-to-divisionsymbol",
         level: Authoring,
         summary: "Collapse divsymbol to the documented divisionsymbol character alias.",
         enabled_by_packages: [Physics],
-        triggers: char_targets![&physics::chars::DIVSYMBOL],
-        consumes: RuleConsumes {
-            eliminates: char_targets![&physics::chars::DIVSYMBOL],
-            touches: &[],
-        },
-        produces: RuleProduces {
-            targets: char_targets![&physics::chars::DIVISIONSYMBOL],
-        },
-        apply(rule, cx, node_id) {
-            let alias_names = [physics::chars::DIVSYMBOL.name];
-            let (subject, args) = match cx.node(node_id) {
-                Node::Command { name, args, .. } if alias_names.contains(&name.as_str()) => {
-                    (format!("\\{name}"), args)
-                }
-                _ => return Ok(RuleEffect::Skipped),
-            };
-            cx.for_rule(Self::KEY).expect_no_args(args, &subject)?;
-
-            cx.ast.replace_node(node_id, bare_command_node(physics::chars::DIVISIONSYMBOL.name));
-            Ok(RuleEffect::Applied)
-        }
+        kind: char,
+        canonical: &physics::chars::DIVISIONSYMBOL,
+        aliases: [&physics::chars::DIVSYMBOL],
     }
 }
 

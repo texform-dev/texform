@@ -14,38 +14,17 @@
 
 use texform_knowledge::builtin::ams;
 
-use crate::ast::Node;
-use crate::rewrite::helpers::bare_command_node;
-use crate::rewrite::rule::{RuleConsumes, RuleEffect, RuleProduces};
-use crate::rewrite::{char_targets, define_rule};
+use crate::rewrite::alias_rule;
 
-define_rule! {
+alias_rule! {
     pub static GGGTR_TO_GGG: GggtrToGggRule {
         key: Ams / "gggtr-to-ggg",
         level: Authoring,
         summary: "Collapse gggtr to the shorter ggg character.",
         enabled_by_packages: [Ams],
-        triggers: char_targets![&ams::chars::GGGTR],
-        consumes: RuleConsumes {
-            eliminates: char_targets![&ams::chars::GGGTR],
-            touches: &[],
-        },
-        produces: RuleProduces {
-            targets: char_targets![&ams::chars::GGG],
-        },
-        apply(rule, cx, node_id) {
-            let alias_names = [ams::chars::GGGTR.name];
-            let (subject, args) = match cx.node(node_id) {
-                Node::Command { name, args, .. } if alias_names.contains(&name.as_str()) => {
-                    (format!("\\{name}"), args)
-                }
-                _ => return Ok(RuleEffect::Skipped),
-            };
-            cx.for_rule(Self::KEY).expect_no_args(args, &subject)?;
-
-            cx.ast.replace_node(node_id, bare_command_node(ams::chars::GGG.name));
-            Ok(RuleEffect::Applied)
-        }
+        kind: char,
+        canonical: &ams::chars::GGG,
+        aliases: [&ams::chars::GGGTR],
     }
 }
 

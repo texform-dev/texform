@@ -14,8 +14,7 @@
 
 use texform_knowledge::builtin::base;
 
-use super::helpers::consume_following_text_separator;
-use crate::rewrite::helpers::prefix_command_node;
+use crate::rewrite::helpers::{consume_following_text_separator, prefix_command_node};
 use crate::rewrite::rule::{RuleConsumes, RuleEffect, RuleProduces};
 use crate::rewrite::{cmd_targets, define_rule};
 

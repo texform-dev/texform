@@ -16,38 +16,20 @@
 
 use texform_knowledge::builtin::base;
 
-use crate::ast::Node;
-use crate::rewrite::helpers::bare_command_node;
-use crate::rewrite::rule::{RuleConsumes, RuleEffect, RuleProduces};
-use crate::rewrite::{char_targets, define_rule};
+use crate::rewrite::alias_rule;
 
-define_rule! {
+alias_rule! {
     pub static SEMANTIC_DOTS_TO_LDOTS: SemanticDotsToLdotsRule {
         key: Base / "semantic-dots-to-ldots",
         level: Faithful,
         summary: "Normalize semantic baseline ellipsis aliases to ldots for corpus form.",
         enabled_by_packages: [Base],
-        triggers: char_targets![&base::chars::DOTSC, &base::chars::DOTSO],
-        consumes: RuleConsumes {
-            eliminates: char_targets![&base::chars::DOTSC, &base::chars::DOTSO],
-            touches: &[],
-        },
-        produces: RuleProduces {
-            targets: char_targets![&base::chars::LDOTS],
-        },
-        apply(rule, cx, node_id) {
-            let alias_names = [base::chars::DOTSC.name, base::chars::DOTSO.name];
-            let (subject, args) = match cx.node(node_id) {
-                Node::Command { name, args, .. } if alias_names.contains(&name.as_str()) => {
-                    (format!("\\{name}"), args)
-                }
-                _ => return Ok(RuleEffect::Skipped),
-            };
-            cx.for_rule(Self::KEY).expect_no_args(args, &subject)?;
-
-            cx.ast.replace_node(node_id, bare_command_node(base::chars::LDOTS.name));
-            Ok(RuleEffect::Applied)
-        }
+        kind: char,
+        canonical: &base::chars::LDOTS,
+        aliases: [
+            &base::chars::DOTSC,
+            &base::chars::DOTSO,
+        ],
     }
 }
 

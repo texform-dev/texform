@@ -14,38 +14,17 @@
 
 use texform_knowledge::builtin::base;
 
-use crate::ast::Node;
-use crate::rewrite::helpers::bare_command_node;
-use crate::rewrite::rule::{RuleConsumes, RuleEffect, RuleProduces};
-use crate::rewrite::{char_targets, define_rule};
+use crate::rewrite::alias_rule;
 
-define_rule! {
+alias_rule! {
     pub static GETS_TO_LEFTARROW: GetsToLeftarrowRule {
         key: Base / "gets-to-leftarrow",
         level: Faithful,
         summary: "Normalize gets to leftarrow for corpus form.",
         enabled_by_packages: [Base],
-        triggers: char_targets![&base::chars::GETS],
-        consumes: RuleConsumes {
-            eliminates: char_targets![&base::chars::GETS],
-            touches: &[],
-        },
-        produces: RuleProduces {
-            targets: char_targets![&base::chars::LEFTARROW],
-        },
-        apply(rule, cx, node_id) {
-            let alias_names = [base::chars::GETS.name];
-            let (subject, args) = match cx.node(node_id) {
-                Node::Command { name, args, .. } if alias_names.contains(&name.as_str()) => {
-                    (format!("\\{name}"), args)
-                }
-                _ => return Ok(RuleEffect::Skipped),
-            };
-            cx.for_rule(Self::KEY).expect_no_args(args, &subject)?;
-
-            cx.ast.replace_node(node_id, bare_command_node(base::chars::LEFTARROW.name));
-            Ok(RuleEffect::Applied)
-        }
+        kind: char,
+        canonical: &base::chars::LEFTARROW,
+        aliases: [&base::chars::GETS],
     }
 }
 

@@ -14,43 +14,17 @@
 
 use texform_knowledge::builtin::mathtools;
 
-use crate::ast::Node;
-use crate::rewrite::rule::{RuleConsumes, RuleEffect, RuleProduces};
-use crate::rewrite::{define_rule, env_targets};
+use crate::rewrite::alias_rule;
 
-define_rule! {
+alias_rule! {
     pub static DRCASES_TO_RCASES: DrcasesToRcasesRule {
         key: Mathtools / "drcases-to-rcases",
         level: Equiv,
         summary: "Rewrite the display-style mathtools drcases environment to mathtools rcases.",
         enabled_by_packages: [Mathtools],
-        triggers: env_targets![&mathtools::env::DRCASES],
-        consumes: RuleConsumes {
-            eliminates: env_targets![&mathtools::env::DRCASES],
-            touches: &[],
-        },
-        produces: RuleProduces {
-            targets: env_targets![&mathtools::env::RCASES],
-        },
-        apply(rule, cx, node_id) {
-            let Some(env) = cx.match_environment(node_id, &mathtools::env::DRCASES) else {
-                return Ok(RuleEffect::Skipped);
-            };
-            let subject = format!(r"\begin{{{}}}", env.name);
-            cx.for_rule(Self::KEY).expect_no_args(env.args, &subject)?;
-            let body = env.body;
-
-            cx.ast.replace_node(
-                node_id,
-                Node::Environment {
-                    name: mathtools::env::RCASES.name.into(),
-                    args: Box::default(),
-                    known: true,
-                    body,
-                },
-            );
-            Ok(RuleEffect::Applied)
-        }
+        kind: env,
+        canonical: &mathtools::env::RCASES,
+        aliases: [&mathtools::env::DRCASES],
     }
 }
 

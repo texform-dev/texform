@@ -156,7 +156,6 @@ pub(crate) mod base {
         pub(crate) mod spacing_alias {
             pub(crate) mod control_space_to_tilde;
             pub(crate) mod gt_space_to_colon_space;
-            pub(crate) mod helpers;
             pub(crate) mod hfil_to_hfill;
             pub(crate) mod hfilll_to_hfill;
             pub(crate) mod hskip_to_hspace;
@@ -198,7 +197,6 @@ pub(crate) mod base {
             pub(crate) mod allowbreak_drop;
             pub(crate) mod badbreak_drop;
             pub(crate) mod goodbreak_drop;
-            pub(crate) mod helpers;
             pub(crate) mod mathstrut_drop;
             pub(crate) mod nobreak_drop;
             pub(crate) mod strut_drop;

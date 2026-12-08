@@ -11,7 +11,8 @@ use crate::ast::{
     Argument, ArgumentKind, ArgumentSlot, ArgumentValue, Ast, ContentMode, Delimiter, GroupKind,
     Node, NodeId, Slot,
 };
-use crate::rewrite::rule::RuleEffect;
+use crate::rewrite::RuleError;
+use crate::rewrite::rule::{RuleEffect, RuleKey};
 use crate::rewrite::rule_context::RuleContext;
 
 /// Creates a mandatory content argument slot wrapping the subtree rooted at `node_id`.
@@ -142,6 +143,37 @@ pub fn remove_node_preserving_slot(ast: &mut Ast, node_id: NodeId) {
             mode,
         },
     );
+}
+
+/// Drops a matched prefix command node after validating its expected argument slot count.
+pub(crate) fn drop_prefix_command(
+    cx: &mut RuleContext<'_>,
+    rule: RuleKey,
+    node_id: NodeId,
+    record: &'static BuiltinCommandRecord,
+) -> Result<RuleEffect, RuleError> {
+    let Some(command) = cx.match_command(node_id, record) else {
+        return Ok(RuleEffect::Skipped);
+    };
+    let subject = command.subject();
+    cx.for_rule(rule)
+        .expect_arg_len(command.args, record.argspec.args.len(), &subject)?;
+
+    remove_node_preserving_slot(cx.ast, node_id);
+    Ok(RuleEffect::Applied)
+}
+
+/// Consumes one normalized ASCII space from a following text node when present.
+pub(crate) fn consume_following_text_separator(ast: &mut Ast, node_id: NodeId) {
+    let Some(next_id) = ast.next_sibling(node_id) else {
+        return;
+    };
+    let Some(text) = ast.text_mut(next_id) else {
+        return;
+    };
+    if let Some(rest) = text.strip_prefix(' ') {
+        *text = crate::ast::AstStr::from(rest);
+    }
 }
 
 /// Returns the content mode `node_id` is read in, as determined by the slot it occupies.

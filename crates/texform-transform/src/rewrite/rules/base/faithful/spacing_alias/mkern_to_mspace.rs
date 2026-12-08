@@ -18,8 +18,10 @@
 
 use texform_knowledge::builtin::base;
 
-use super::helpers::{consume_following_text_separator, required_dimension};
-use crate::rewrite::helpers::{dimension_slot, prefix_command_node};
+use super::helpers::required_dimension;
+use crate::rewrite::helpers::{
+    consume_following_text_separator, dimension_slot, prefix_command_node,
+};
 use crate::rewrite::rule::{RuleConsumes, RuleEffect, RuleProduces};
 use crate::rewrite::{cmd_targets, define_rule};
 

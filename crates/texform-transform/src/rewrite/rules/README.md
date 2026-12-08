@@ -230,15 +230,13 @@ Prefer this macro for rules that:
 
 The inline form exposes `Self::KEY`, and rule bodies should bind a scoped context with `cx.for_rule(Self::KEY)` for shape checks and argument extraction. The explicit rule variable remains available for rare cases that need the full rule value.
 
-When IDE navigation matters more than keeping the body inline, use the `apply_fn: path` variant and move the rewrite code into a normal function.
-
 ## Choosing `level`
 
 Classify a rule by asking which profile first accepts its output as a suitable product. See [RuleLevel](../../../README.md#rulelevel) for the level definitions; keep them in the transform reference rather than duplicating them per rule.
 
 ## alias_rule!
 
-Use `alias_rule!` only for prefix-command canonicalization where aliases and the canonical command share the same `allowed_mode` and `argspec.source`, and the rule only renames the command. Every alias must be fully equivalent to the canonical command in every input; physics.sty defines `\dv` as `\derivative`, for example:
+Use `alias_rule!` for unconditional rename canonicalization of structurally compatible prefix commands, character-backed commands, or environments. Every alias must be fully equivalent to the canonical target in every input; physics.sty defines `\dv` as `\derivative`, for example:
 
 ```rust
 alias_rule! {
@@ -253,23 +251,50 @@ alias_rule! {
 }
 ```
 
-When an alias renders like the canonical command only in some contexts, write a `define_rule!` that checks them. physics.sty prints `\trace(x)` with literal parentheses but `\tr(x)` with an auto-sized fence, so `physics/trace-to-tr` renames only a bare `\trace`.
+Pass `kind: char` for character-backed command aliases and `kind: env` for environment aliases:
 
-`alias_rule!` enforces only structural invariants:
+```rust
+alias_rule! {
+    pub static LE_TO_LEQ: LeToLeqRule {
+        key: Base / "le-to-leq",
+        level: Authoring,
+        summary: "Collapse le to the standard leq character.",
+        enabled_by_packages: [Base],
+        kind: char,
+        canonical: &base::chars::LEQ,
+        aliases: [&base::chars::LE],
+    }
+}
 
-1. Canonical and alias commands must all be `Prefix`
-2. `allowed_mode` must match
-3. `argspec.source` must match
-4. The alias list must be non-empty and must not contain the canonical command
+alias_rule! {
+    pub static DCASES_TO_CASES: DcasesToCasesRule {
+        key: Mathtools / "dcases-to-cases",
+        level: Equiv,
+        summary: "Rewrite the display-style mathtools dcases environment to AMS cases.",
+        enabled_by_packages: [Mathtools],
+        kind: env,
+        canonical: &ams::env::CASES,
+        aliases: [&mathtools::env::DCASES],
+    }
+}
+```
 
-`alias_rule!` declares aliases as eliminated commands and the canonical command as the produced command. The engine attempts the rule when the current node matches one of the alias command names.
+When an alias renders like the canonical target only in some contexts, write a `define_rule!` that checks them. physics.sty prints `\trace(x)` with literal parentheses but `\tr(x)` with an auto-sized fence, so `physics/trace-to-tr` renames only a bare `\trace`.
+
+`alias_rule!` enforces only structural invariants (via debug assertions on first metadata initialization):
+
+1. The alias list must be non-empty and must not contain the canonical target
+2. Prefix command form (no `kind:` field): canonical and aliases must all be `Prefix` with matching `allowed_mode` and `argspec.source`
+3. `kind: char`: canonical and aliases must share the same `allowed_mode`, and runtime nodes must carry zero arguments
+4. `kind: env`: canonical and aliases must share the same `allowed_mode`, `body_mode`, and `argspec.source`, and runtime nodes must match the expected argument slot count
+
+`alias_rule!` declares aliases as eliminated targets and the canonical record as the produced target (using `RuleTarget::Command`, `RuleTarget::Character`, or `RuleTarget::Environment` according to the form). The engine attempts the rule when the current node matches one of the alias names.
 
 Do not use `alias_rule!` for:
 
-1. Package-variant handling of same-name commands
-2. Character-backed commands such as base `\Re`
-3. Infix, declarative, or environment canonicalization
-4. Rules that need any AST surgery beyond renaming a prefix command
+1. Package-variant handling of same-name targets
+2. Infix or declarative command canonicalization
+3. Rules that need context guards or any AST surgery beyond renaming the matched node
 
 ## Sugar Macros
 

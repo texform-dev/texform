@@ -15,43 +15,17 @@
 use texform_knowledge::builtin::ams;
 use texform_knowledge::builtin::mathtools;
 
-use crate::ast::Node;
-use crate::rewrite::rule::{RuleConsumes, RuleEffect, RuleProduces};
-use crate::rewrite::{define_rule, env_targets};
+use crate::rewrite::alias_rule;
 
-define_rule! {
+alias_rule! {
     pub static DCASES_TO_CASES: DcasesToCasesRule {
         key: Mathtools / "dcases-to-cases",
         level: Equiv,
         summary: "Rewrite the display-style mathtools dcases environment to AMS cases.",
         enabled_by_packages: [Mathtools],
-        triggers: env_targets![&mathtools::env::DCASES],
-        consumes: RuleConsumes {
-            eliminates: env_targets![&mathtools::env::DCASES],
-            touches: &[],
-        },
-        produces: RuleProduces {
-            targets: env_targets![&ams::env::CASES],
-        },
-        apply(rule, cx, node_id) {
-            let Some(env) = cx.match_environment(node_id, &mathtools::env::DCASES) else {
-                return Ok(RuleEffect::Skipped);
-            };
-            let subject = format!(r"\begin{{{}}}", env.name);
-            cx.for_rule(Self::KEY).expect_no_args(env.args, &subject)?;
-            let body = env.body;
-
-            cx.ast.replace_node(
-                node_id,
-                Node::Environment {
-                    name: ams::env::CASES.name.into(),
-                    args: Box::default(),
-                    known: true,
-                    body,
-                },
-            );
-            Ok(RuleEffect::Applied)
-        }
+        kind: env,
+        canonical: &ams::env::CASES,
+        aliases: [&mathtools::env::DCASES],
     }
 }
 
