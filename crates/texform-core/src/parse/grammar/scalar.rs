@@ -3,7 +3,7 @@
 
 use texform_interface::syntax_node::{ContentMode, Delimiter};
 
-use crate::column_parser::validate_column_template;
+use super::column::validate_column_template;
 use crate::dimension::is_valid_dimension_unit;
 use crate::knowledge::{ArgSpec, Catalog, DelimiterToken, ValueKind};
 use crate::lexer::Token;

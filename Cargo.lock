@@ -1219,7 +1219,6 @@ name = "texform-interface"
 version = "0.12.0"
 dependencies = [
  "serde",
- "serde_json",
  "tsify-next",
  "wasm-bindgen",
 ]

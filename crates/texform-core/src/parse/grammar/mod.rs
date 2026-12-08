@@ -2,6 +2,7 @@
 //! modes.
 
 mod arguments;
+mod column;
 mod command;
 mod environment;
 mod group;
