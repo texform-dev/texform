@@ -46,7 +46,7 @@ fn invalid_at(what: &str, path: &[String], message: impl std::fmt::Display) -> P
     }
 }
 
-fn python_type_name(value: &Bound<'_, PyAny>) -> String {
+pub(crate) fn python_type_name(value: &Bound<'_, PyAny>) -> String {
     match value.get_type().name() {
         Ok(name) => name.to_string(),
         Err(_) => "unknown".to_string(),
