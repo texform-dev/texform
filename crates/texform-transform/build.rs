@@ -1,23 +1,15 @@
-//! Build script that auto-discovers builtin rewrite rule modules and emits
-//! the LowerAttributes phase data tables.
+//! Build script that auto-discovers builtin rewrite rule modules.
 //!
 //! Rule files live under `src/rewrite/rules/` and declare exactly one
 //! `pub static UPPER_SNAKE: SomeRuleType`, where the constant name is the
 //! UPPER_SNAKE_CASE form of the file stem. Support files named `helpers.rs` or
 //! `_*.rs` are emitted as normal modules but are not added to `ALL_RULES`. The
 //! generated registry file itself is ignored by discovery.
-//!
-//! LowerAttributes data is generated from
-//! `src/lower_attributes/data.yaml` via the codegen module included
-//! below.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::{env, fs};
-
-#[path = "src/lower_attributes/codegen.rs"]
-mod lower_attributes_codegen;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ModuleEntry {
@@ -293,13 +285,9 @@ fn rule_path(entry: &ModuleEntry) -> String {
 fn main() {
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
     let manifest_dir_path = Path::new(&manifest_dir);
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    lower_attributes_codegen::generate(manifest_dir_path, &out_dir);
 
     let rules_dir = manifest_dir_path.join("src/rewrite/rules");
     println!("cargo:rerun-if-changed={}", rules_dir.display());
-    println!("cargo:rerun-if-changed=src/lower_attributes/data.yaml");
-    println!("cargo:rerun-if-changed=src/lower_attributes/codegen.rs");
     println!("cargo:rerun-if-changed=build.rs");
 
     let mut entries = Vec::new();

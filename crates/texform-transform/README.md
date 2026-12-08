@@ -226,7 +226,7 @@ Bindings use a transport DTO with the same four-phase hierarchy. Rules are sorte
 
 ### LowerAttributes
 
-`lower_attributes/codegen.rs` loads `data.yaml` into build-time tables in `OUT_DIR`. The phase recognizes declarative commands (for example `\bf`, `\large`, `\sf`) and registered prefix wrappers (for example `\mathbf{...}`, `\textbf{...}`) from that map. It does not hard-code a protected command list.
+`lower_attributes/table.rs` defines the static attribute table and validates it against the builtin knowledge base in unit tests. The phase recognizes declarative commands (for example `\bf`, `\large`, `\sf`) and registered prefix wrappers (for example `\mathbf{...}`, `\textbf{...}`) from that table. It does not hard-code a protected command list.
 
 Attributes are tracked as an `AttributeSet`. Prefix-backed values become wrappers; declarative-only values remain inside the existing local group or prefix argument, while siblings resume the state from before that scope. The phase records only declarations that remain outside emitted wrappers, preserves explicit style across implicit math boundaries, and never synthesizes default style or size commands. A redundant declarative or a prefix with an empty body normally vanishes, but stays when removing it would create a boundary hazard, as in the `physics` `\Im\mathbf{}{x}`, where `\Im` would otherwise read `{x}`; this keeps the phase from relying on boundary separation.
 
