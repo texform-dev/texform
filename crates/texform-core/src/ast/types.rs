@@ -9,8 +9,8 @@ use texform_interface::syntax_node::SyntaxNode;
 #[cfg(doc)]
 use super::Ast;
 use super::arena::{
-    AST_FLAG_BRACE_GROUP, AST_FLAG_COMMAND_LIKE, AST_FLAG_DECLARATIVE, AST_FLAG_OMITTED_SLOT,
-    AST_FLAG_PRIME, AST_FLAG_TEXT,
+    AST_FLAG_BRACE_GROUP, AST_FLAG_COMMAND_LIKE, AST_FLAG_DECLARATIVE, AST_FLAG_DELIMITED_GROUP,
+    AST_FLAG_OMITTED_SLOT, AST_FLAG_PRIME, AST_FLAG_TEXT,
 };
 
 /// Compact inline-first UTF-8 string for AST identifiers and short scalars.
@@ -45,6 +45,10 @@ pub(super) fn node_summary_flags(node: &Node) -> u16 {
             kind: GroupKind::Explicit | GroupKind::Implicit,
             ..
         } => return AST_FLAG_BRACE_GROUP,
+        Node::Group {
+            kind: GroupKind::Delimited(_),
+            ..
+        } => return AST_FLAG_DELIMITED_GROUP,
         Node::Infix { .. }
         | Node::Command { known: false, .. }
         | Node::Environment { known: false, .. } => return AST_FLAG_COMMAND_LIKE,

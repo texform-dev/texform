@@ -17,6 +17,7 @@ pub(super) const AST_FLAG_PRIME: u16 = 1 << 2;
 pub(super) const AST_FLAG_BRACE_GROUP: u16 = 1 << 3;
 pub(super) const AST_FLAG_COMMAND_LIKE: u16 = 1 << 4;
 pub(super) const AST_FLAG_OMITTED_SLOT: u16 = 1 << 5;
+pub(super) const AST_FLAG_DELIMITED_GROUP: u16 = 1 << 6;
 
 #[cold]
 #[inline(never)]
@@ -610,6 +611,12 @@ impl Ast {
     #[inline(always)]
     pub fn may_have_command_like(&self) -> bool {
         (self.summary_flags & AST_FLAG_COMMAND_LIKE) != 0
+    }
+
+    /// Conservative O(1) hint: `false` guarantees the AST contains no `\left ... \right` delimited group.
+    #[inline(always)]
+    pub fn may_have_delimited_group(&self) -> bool {
+        (self.summary_flags & AST_FLAG_DELIMITED_GROUP) != 0
     }
 
     /// Conservative O(1) hint: `false` guarantees no command/declarative/environment has an omitted trailing slot.

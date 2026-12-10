@@ -12,7 +12,7 @@ use rustc_hash::FxHashMap;
 use texform_interface::syntax_node::ContentMode;
 use texform_knowledge::builtin::ALL_PACKAGES;
 
-use crate::ast::{ArgumentSlot, ArgumentValue, Ast, Node, NodeId};
+use crate::ast::{ArgumentSlot, ArgumentValue, Ast, GroupKind, Node, NodeId};
 
 const FLAG_CMD: u8 = 1;
 const FLAG_CHAR: u8 = 2;
@@ -101,7 +101,7 @@ pub fn visit_ast_targets<'a, F>(ast: &'a Ast, mut on_target: F)
 where
     F: FnMut(TargetKind, ContentMode, &'a str),
 {
-    if !ast.may_have_command_like() {
+    if !ast.may_have_command_like() && !ast.may_have_delimited_group() {
         return;
     }
     let flags_table = builtin_cmd_like_flags();
@@ -124,9 +124,27 @@ fn visit_node_in_mode<'a, F>(
     F: FnMut(TargetKind, ContentMode, &'a str),
 {
     match ast.node(id) {
-        Node::Root { mode, children } | Node::Group { mode, children, .. } => {
+        Node::Root { mode, children } => {
             for &child in children {
                 visit_node_in_mode(ast, child, *mode, flags_table, on_target);
+            }
+        }
+        Node::Group {
+            mode,
+            children,
+            kind,
+        } => {
+            // The parser folds `\left ... \right` into one group node, so the
+            // pair is counted here rather than as command nodes.
+            let delimited = matches!(kind, GroupKind::Delimited(_));
+            if delimited {
+                emit_cmd_like(flags_table, inherited_mode, "left", on_target);
+            }
+            for &child in children {
+                visit_node_in_mode(ast, child, *mode, flags_table, on_target);
+            }
+            if delimited {
+                emit_cmd_like(flags_table, inherited_mode, "right", on_target);
             }
         }
         Node::Command { name, args, .. } | Node::Declarative { name, args } => {
@@ -248,6 +266,23 @@ mod tests {
         assert_eq!(counts.get("env:matrix"), Some(&1));
         assert_eq!(counts.get("cmd:frac"), Some(&1));
         assert_eq!(counts.get("char:le"), Some(&1));
+    }
+
+    #[test]
+    fn counts_left_right_pairs() {
+        let counts = count(r"\left( x \right) + \left. \frac{a}{b} \right|");
+
+        assert_eq!(counts.get("cmd:left"), Some(&2));
+        assert_eq!(counts.get("cmd:right"), Some(&2));
+        assert_eq!(counts.get("cmd:frac"), Some(&1));
+    }
+
+    #[test]
+    fn counts_left_right_without_other_commands() {
+        let counts = count(r"\left( x \right)");
+
+        assert_eq!(counts.get("cmd:left"), Some(&1));
+        assert_eq!(counts.get("cmd:right"), Some(&1));
     }
 
     #[test]
