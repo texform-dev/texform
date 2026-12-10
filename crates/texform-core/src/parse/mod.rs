@@ -26,6 +26,7 @@ pub use context::{
     KnowledgeBaseBuilder, MutationSummary, PackageLoadError, ParseContext, ParseContextBuildError,
     ParseContextBuilder,
 };
+pub(crate) use grammar::escaped_symbol_char;
 pub(crate) use grammar::scalar::validate_scalar_argument;
 pub use grammar::scalar::{is_backtracking_optional_scalar, optional_scalar_reads};
 #[doc(hidden)]

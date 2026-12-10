@@ -14,6 +14,7 @@ use texform_interface::syntax_node::ContentMode;
 use crate::lexer::Token;
 use crate::parse::diagnostics;
 use crate::parse::parser::{PResult, RecoveryHint, TokenParser};
+pub(crate) use command::escaped_symbol_char;
 pub(super) use math::MathBoundaryKind;
 pub(super) use math::MathListKind;
 

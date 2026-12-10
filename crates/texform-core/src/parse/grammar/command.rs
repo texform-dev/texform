@@ -12,7 +12,7 @@ use crate::parse::result::Span;
 
 /// Map the seven TeX escaped symbol control sequences to their literal characters.
 #[inline]
-fn escaped_symbol_char(name: &str) -> Option<char> {
+pub(crate) fn escaped_symbol_char(name: &str) -> Option<char> {
     match name {
         "%" => Some('%'),
         "$" => Some('$'),

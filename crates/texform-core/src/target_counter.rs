@@ -12,7 +12,8 @@ use rustc_hash::FxHashMap;
 use texform_interface::syntax_node::ContentMode;
 use texform_knowledge::builtin::ALL_PACKAGES;
 
-use crate::ast::{ArgumentSlot, ArgumentValue, Ast, GroupKind, Node, NodeId};
+use crate::ast::{ArgumentSlot, ArgumentValue, Ast, Delimiter, GroupKind, Node, NodeId};
+use crate::parse::escaped_symbol_char;
 
 const FLAG_CMD: u8 = 1;
 const FLAG_CHAR: u8 = 2;
@@ -135,16 +136,21 @@ fn visit_node_in_mode<'a, F>(
             kind,
         } => {
             // The parser folds `\left ... \right` into one group node, so the
-            // pair is counted here rather than as command nodes.
-            let delimited = matches!(kind, GroupKind::Delimited(_));
-            if delimited {
+            // pair and its delimiters are counted here rather than as command nodes.
+            let delimiters = match kind {
+                GroupKind::Delimited(pair) => Some(&**pair),
+                _ => None,
+            };
+            if let Some((left, _)) = delimiters {
                 emit_cmd_like(flags_table, inherited_mode, "left", on_target);
+                emit_delimiter(flags_table, left, on_target);
             }
             for &child in children {
                 visit_node_in_mode(ast, child, *mode, flags_table, on_target);
             }
-            if delimited {
+            if let Some((_, right)) = delimiters {
                 emit_cmd_like(flags_table, inherited_mode, "right", on_target);
+                emit_delimiter(flags_table, right, on_target);
             }
         }
         Node::Command { name, args, .. } | Node::Declarative { name, args } => {
@@ -212,6 +218,26 @@ fn emit_cmd_like<'a, F>(
     }
 }
 
+/// Count a control-sequence delimiter the same way as the standalone command
+/// (for example `\left\langle` counts `\langle`). Escaped symbols such as `\{`
+/// parse as plain characters when written standalone, so they are skipped like
+/// character delimiters such as `(` and the empty delimiter `.`: the counter does
+/// not track plain characters.
+#[inline]
+fn emit_delimiter<'a, F>(
+    flags_table: &FxHashMap<&'static str, u8>,
+    delimiter: &'a Delimiter,
+    on_target: &mut F,
+) where
+    F: FnMut(TargetKind, ContentMode, &'a str),
+{
+    if let Delimiter::Control(name) = delimiter
+        && escaped_symbol_char(name).is_none()
+    {
+        emit_cmd_like(flags_table, ContentMode::Math, name.as_str(), on_target);
+    }
+}
+
 fn visit_args<'a, F>(
     ast: &'a Ast,
     args: &'a [ArgumentSlot],
@@ -229,8 +255,10 @@ fn visit_args<'a, F>(
             ArgumentValue::TextContent(node) => {
                 visit_node_in_mode(ast, *node, ContentMode::Text, flags_table, on_target);
             }
-            ArgumentValue::Delimiter(_)
-            | ArgumentValue::CSName(_)
+            ArgumentValue::Delimiter(delimiter) => {
+                emit_delimiter(flags_table, delimiter, on_target);
+            }
+            ArgumentValue::CSName(_)
             | ArgumentValue::ControlSequence(_)
             | ArgumentValue::Dimension(_)
             | ArgumentValue::Integer(_)
@@ -283,6 +311,42 @@ mod tests {
 
         assert_eq!(counts.get("cmd:left"), Some(&1));
         assert_eq!(counts.get("cmd:right"), Some(&1));
+    }
+
+    #[test]
+    fn counts_control_sequence_delimiters() {
+        let counts =
+            count(r"\left\langle x \middle\vert y \right\rangle + \bigl\lbrace z \bigr\rbrace");
+
+        assert_eq!(counts.get("cmd:langle"), Some(&1));
+        assert_eq!(counts.get("cmd:rangle"), Some(&1));
+        assert_eq!(counts.get("cmd:vert"), Some(&1));
+        assert_eq!(counts.get("cmd:lbrace"), Some(&1));
+        assert_eq!(counts.get("cmd:rbrace"), Some(&1));
+        assert_eq!(counts.get("cmd:middle"), Some(&1));
+        assert_eq!(counts.get("cmd:bigl"), Some(&1));
+    }
+
+    #[test]
+    fn delimiters_count_like_standalone_commands() {
+        let delimited = count(r"\left\langle x \right.");
+        let standalone = count(r"\langle");
+
+        assert!(standalone.contains_key("cmd:langle") || standalone.contains_key("char:langle"));
+        assert_eq!(delimited.get("cmd:langle"), standalone.get("cmd:langle"));
+        assert_eq!(delimited.get("char:langle"), standalone.get("char:langle"));
+    }
+
+    #[test]
+    fn character_and_escaped_delimiters_are_not_counted() {
+        for src in [r"\left( x \right.", r"\left\{ x \right\}"] {
+            let counts = count(src);
+
+            assert_eq!(counts.len(), 2, "{src}: {counts:?}");
+            assert_eq!(counts.get("cmd:left"), Some(&1));
+            assert_eq!(counts.get("cmd:right"), Some(&1));
+        }
+        assert!(count(r"\{ x \}").is_empty());
     }
 
     #[test]
