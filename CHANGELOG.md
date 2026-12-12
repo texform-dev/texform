@@ -3,6 +3,31 @@
 All notable changes to TeXForm are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). A single version number covers the Rust crate ([crates.io](https://crates.io/crates/texform)), the Python package ([PyPI](https://pypi.org/project/texform/)), and the JavaScript package ([npm](https://www.npmjs.com/package/texform)).
+## [0.12.1] - 2026-12-12
+
+### Added
+
+- Read `\sp` and `\sb` as `^` and `_`
+- Add `\sp` and `\sb` records
+
+### Changed
+
+- Reuse parser stacks and streamline token scanning
+- Reuse thread-local normalize scratch across debug and release
+- Index candidate arena slots by node kind
+- Intern builtin names and index transform candidates
+- Avoid temporary buffers for absent rewrite candidates
+- Optimize serializer with byte-level spacing checks and lazy protection map
+- Parse directly into Ast with ParseScratch and catalog bloom filters
+- Compact AST arena, layout compression, and EcoString
+- Accelerate transform passes with bloom filters, flat scans, and O(1) flattening
+
+### Fixed
+
+- Reject a zero `rewrite.max_iterations`
+- Count control-sequence delimiters in target counts
+- Count `\left` and `\right` in target counts
+- Enforce AST edit invariants, seal node_opt_mut, and avoid eager formatting
 
 ## [0.12.0] - 2026-11-29
 
