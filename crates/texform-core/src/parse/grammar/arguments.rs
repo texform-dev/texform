@@ -92,7 +92,7 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
         self.with_recursion(|p| {
             let mut slots = p.ast.take_arg_vec(args.len());
 
-            for spec in args {
+            for (index, spec) in args.iter().enumerate() {
                 if !spec.no_leading_space {
                     p.cursor.skip_ws();
                 } else if allow_row_break_opt_space
@@ -106,7 +106,16 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                     }
                 }
 
-                let mut slot = p.parse_single_argument(spec, context_label)?;
+                let slot_start = p.cursor.pos();
+                let mut slot = match p.parse_single_argument(spec, context_label) {
+                    Ok(slot) => slot,
+                    Err(abort) => {
+                        if !p.config.abort_on_error {
+                            p.skip_failed_arguments(slot_start, &args[index + 1..]);
+                        }
+                        return Err(abort);
+                    }
+                };
                 if let Some(argument) = slot.as_mut() {
                     argument.no_leading_space = spec.no_leading_space;
                 }
@@ -115,6 +124,32 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
 
             Ok(slots)
         })
+    }
+
+    /// After a braced argument at `slot_start` failed, move past its group and
+    /// the groups of the `remaining` slots.
+    ///
+    /// Recovery ends the failed command here, so the arguments it never read
+    /// are not parsed as content, possibly in the wrong mode.
+    fn skip_failed_arguments(&mut self, slot_start: usize, remaining: &[ArgSpec]) {
+        let failed_at = self.cursor.pos();
+        self.cursor.set_pos(slot_start);
+        if self.cursor.scan_braced(true).is_err() {
+            self.cursor.set_pos(failed_at);
+            return;
+        }
+        for spec in remaining {
+            let before = self.cursor.pos();
+            self.cursor.skip_ws();
+            let skipped = match self.cursor.peek() {
+                Some(Token::LBrace) if spec.required => self.cursor.scan_braced(true).is_ok(),
+                Some(Token::LBracket) if !spec.required => self.cursor.scan_bracketed(true).is_ok(),
+                _ => false,
+            };
+            if !skipped {
+                self.cursor.set_pos(before);
+            }
+        }
     }
 
     /// Parse one argument slot described by `spec`.

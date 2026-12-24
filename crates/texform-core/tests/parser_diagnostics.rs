@@ -1245,25 +1245,16 @@ fn unclosed_frac_does_not_report_environment_name_mismatch() {
     let src = r"\frac{a}{b";
     for config in [reject_recover_config(), ParseConfig::LENIENT] {
         let output = parse_shared(src, &config);
-        assert!(
-            output.document().is_none(),
-            "document=None is acceptable; got {:?}",
-            output.document().map(|d| d.to_syntax())
+        assert_error_snippet(&root_child_nodes(&output)[0], src);
+        assert_eq!(output.diagnostics.len(), 1, "{:?}", output.diagnostics);
+        assert_eq!(
+            output.diagnostics[0].kind,
+            ParseDiagnosticKind::ArgumentValidation
         );
         assert!(
-            output
-                .diagnostics
-                .iter()
-                .any(|d| d.kind == ParseDiagnosticKind::ArgumentValidation
-                    && d.message.contains("unclosed brace argument")),
-            "{config:?}: {:?}",
-            output.diagnostics
-        );
-        assert!(
-            output
-                .diagnostics
-                .iter()
-                .all(|d| d.kind != ParseDiagnosticKind::EnvironmentNameMismatch),
+            output.diagnostics[0]
+                .message
+                .contains("unclosed brace argument"),
             "{config:?}: {:?}",
             output.diagnostics
         );
@@ -1774,5 +1765,36 @@ fn unclosed_inline_math_points_at_its_own_opener() {
                 config.abort_on_error
             );
         }
+    }
+}
+
+#[test]
+fn failed_arguments_report_once_and_keep_later_errors() {
+    for (src, expected) in [
+        (r"a+\frac{1}", 1),
+        (r"\hspace{\foo bar}", 1),
+        (r"\begin{array}{@}a\end{array}", 1),
+        (r"\text{a \hspace{x} b}", 1),
+        (r"x^{2}^{3}", 1),
+        (r"\left(\frac{1}\right)", 1),
+        (r"\frac{a}{\sqrt{b}+c", 1),
+        (r"{{a\over x\'}}", 1),
+        (r"\hspace{\foo bar} + \badcmd", 2),
+        (r"{\hspace{x} + \badcmd}", 2),
+        (r"\hspace{x}{\hspace{y}}", 2),
+        // The unread text argument is skipped rather than parsed as math.
+        (r"\raisebox{1pt + 2pt}[1pt]{a_b_c}", 1),
+        (r"\raisebox{1pt + 2pt}{a} + \badcmd", 2),
+        (r"\begin{matrix}a&\hspace{x}b\\\badcmd\end{matrix}", 2),
+        (r"\begin{array}{@}a\end{array}+\badcmd", 2),
+    ] {
+        let output = parse_shared(src, &reject_recover_config());
+        assert_eq!(
+            output.diagnostics.len(),
+            expected,
+            "{src}: {:?}",
+            output.diagnostics
+        );
+        assert!(output.document().is_some(), "{src}");
     }
 }

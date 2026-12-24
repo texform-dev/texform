@@ -128,6 +128,7 @@ impl TokenParser<'_, '_, '_> {
         mode: ContentMode,
         message: String,
     ) -> PResult<NodeId> {
+        let failed_at = self.cursor.pos();
         self.cursor.set_pos(cp.pos);
         if mode == ContentMode::Math {
             self.cursor.skip_ws();
@@ -137,6 +138,7 @@ impl TokenParser<'_, '_, '_> {
         let mut consumed = false;
         let mut opened_env = false;
         let mut nested_envs = 0usize;
+        let mut unclosed_groups = 0usize;
 
         loop {
             let before_ws = self.cursor.pos();
@@ -185,6 +187,36 @@ impl TokenParser<'_, '_, '_> {
                 self.cursor.set_pos(end_pos);
                 consumed = true;
                 break;
+            }
+
+            // Skip balanced groups whole, so that their closing braces are not
+            // reported as further errors. The group that reaches the position
+            // where parsing the item stopped ends the item; what follows it is
+            // parsed again. After an unclosed group, only count braces:
+            // scanning again from every `{` would take quadratic time.
+            match self.cursor.peek() {
+                Some(Token::LBrace) if unclosed_groups == 0 => {
+                    let group_start = self.cursor.pos();
+                    consumed = true;
+                    if self.cursor.scan_braced(true).is_err() {
+                        self.cursor.set_pos(group_start + 1);
+                        unclosed_groups = 1;
+                    } else if !opened_env && self.cursor.pos() >= failed_at {
+                        break;
+                    }
+                    continue;
+                }
+                Some(Token::LBrace) => {
+                    self.cursor.bump();
+                    unclosed_groups += 1;
+                    continue;
+                }
+                Some(Token::RBrace) if unclosed_groups > 1 => {
+                    self.cursor.bump();
+                    unclosed_groups -= 1;
+                    continue;
+                }
+                _ => {}
             }
 
             match self.cursor.peek() {

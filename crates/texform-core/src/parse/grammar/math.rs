@@ -377,7 +377,11 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
                         let recovered = self.recover_item(cp, abort.hint, ContentMode::Math)?;
                         self.items_buf.push(recovered);
                     }
-                    Err(abort) => return Err(abort),
+                    // The hint describes the failed item, not the enclosing
+                    // group that recovery skips. Keeping it would reparse the
+                    // contents of every enclosing group and double the work
+                    // at each level.
+                    Err(abort) => return Err(super::command::downgrade_inner_arg_abort(abort)),
                 }
             }
             Ok(())

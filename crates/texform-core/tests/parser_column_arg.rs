@@ -69,12 +69,10 @@ fn parse_column_arg_uses_shared_dimension_unit_set() {
     }
 
     let invalid = parse_inline_column_command(r"\colspec{p{1zz}}");
-    assert!(
-        invalid.document().is_none(),
-        "column argument with unknown dimension unit should fail"
-    );
-    assert!(
-        !invalid.diagnostics.is_empty(),
-        "expected diagnostics for invalid column dimension"
+    assert_eq!(
+        invalid.diagnostics.len(),
+        1,
+        "column argument with unknown dimension unit should fail once: {:?}",
+        invalid.diagnostics
     );
 }
