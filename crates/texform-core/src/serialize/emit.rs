@@ -10,6 +10,7 @@ use crate::document::NodeSlot;
 
 use super::fragments::{FragmentKind, FragmentRole, Recorder};
 use super::options::StyleSettings;
+use super::script_tokens::is_single_script_token;
 use super::writer::{AtomKind, AtomWriter, BoundaryPolicy, EmissionModes};
 
 /// Recursive AST walker that emits atoms into an [`AtomWriter`].
@@ -22,6 +23,9 @@ pub(super) struct Serializer<'a, R> {
     pub(super) options: &'a StyleSettings,
     pub(super) writer: AtomWriter<R>,
     pub(super) protection: &'a RefCell<Option<FxHashMap<NodeId, bool>>>,
+    /// Base of the next script to visit, set when it must not be written; see
+    /// [`Self::implicit_sideset_base`].
+    pub(super) omitted_base: Option<NodeId>,
 }
 
 impl<'a, R: Recorder> Serializer<'a, R> {
@@ -39,6 +43,7 @@ impl<'a, R: Recorder> Serializer<'a, R> {
             options,
             writer: AtomWriter::with_capacity(recorder, initial_cap),
             protection,
+            omitted_base: None,
         }
     }
 
@@ -97,11 +102,33 @@ impl<'a, R: Recorder> Serializer<'a, R> {
             unreachable!("root must be a root node")
         };
 
+        self.visit_children(children, *mode);
+    }
+
+    /// Visit a node's children in order, each under its own `child` path.
+    pub(super) fn visit_children(&mut self, children: &[NodeId], mode: ContentMode) {
         for (index, &child) in children.iter().enumerate() {
             let checkpoint = self.push_child(index);
-            self.visit(child, *mode);
+            match self.ast.node(child) {
+                Node::Command { name, args, .. }
+                    if mode == ContentMode::Text
+                        && children
+                            .get(index + 1)
+                            .is_some_and(|&next| self.is_text_starting_with_letter(next)) =>
+                {
+                    self.emit_command(name, args, mode, false);
+                }
+                _ => self.visit(child, mode),
+            }
             self.restore_path(checkpoint);
         }
+    }
+
+    fn is_text_starting_with_letter(&self, node: NodeId) -> bool {
+        matches!(
+            self.ast.node(node),
+            Node::Text(text) if text.starts_with(|c: char| c.is_ascii_alphabetic())
+        )
     }
 
     pub(super) fn visit(&mut self, id: NodeId, mode: ContentMode) {
@@ -127,7 +154,7 @@ impl<'a, R: Recorder> Serializer<'a, R> {
                 subscript,
                 superscript,
             } => self.visit_scripted(*base, *subscript, *superscript),
-            Node::Command { name, args, .. } => self.visit_command(name, args, mode),
+            Node::Command { name, args, .. } => self.emit_command(name, args, mode, true),
             Node::Prime { count } => self.visit_prime(*count, mode),
             Node::Char(ch) => self.visit_char(*ch, mode),
             Node::Text(text) => self.writer.emit(
@@ -191,11 +218,7 @@ impl<'a, R: Recorder> Serializer<'a, R> {
                     self.options,
                 );
                 self.emit_delimiter(left, ContentMode::Math, FragmentRole::Delimiter, None);
-                for (index, &child) in children.iter().enumerate() {
-                    let checkpoint = self.push_child(index);
-                    self.visit(child, ContentMode::Math);
-                    self.restore_path(checkpoint);
-                }
+                self.visit_children(children, ContentMode::Math);
                 self.writer.emit(
                     ContentMode::Math,
                     AtomKind::ControlSequence,
@@ -211,7 +234,16 @@ impl<'a, R: Recorder> Serializer<'a, R> {
         }
     }
 
-    fn visit_command(&mut self, name: &str, args: &[Option<Argument>], mode: ContentMode) {
+    /// Emit a command with its arguments. `bare_dimensions` is false when the
+    /// dimension of a TeX primitive must keep its braces; see
+    /// [`Self::visit_primitive_argument`].
+    fn emit_command(
+        &mut self,
+        name: &str,
+        args: &[Option<Argument>],
+        mode: ContentMode,
+        bare_dimensions: bool,
+    ) {
         self.writer
             .emit_control_seq(mode, name, FragmentRole::Head, None, self.options);
 
@@ -219,9 +251,111 @@ impl<'a, R: Recorder> Serializer<'a, R> {
         for (index, slot) in args.iter().enumerate() {
             if empty_genfrac_delimiters && index < 2 {
                 self.emit_empty_brace_argument(index, slot, mode);
-            } else {
+                continue;
+            }
+            if name == "sideset" && index < 2 {
+                self.omitted_base = self.implicit_sideset_base(slot);
+            }
+            if !(bare_dimensions && self.visit_primitive_argument(name, index, slot, mode)) {
                 self.visit_argument_slot(index, slot, mode);
             }
+        }
+    }
+
+    /// The base to omit when a `\sideset` script argument starts with a script
+    /// that had no base in the source, as in `\sideset{}{_m}`.
+    ///
+    /// `\sideset` puts its script arguments right after a box and an operator,
+    /// so a leading `_m` attaches to those, while `{}_m` attaches to an empty
+    /// atom and is placed differently. An explicit `{}` base is therefore kept.
+    /// At the start of any other list, the two forms typeset alike.
+    fn implicit_sideset_base(&self, slot: &ArgumentSlot) -> Option<NodeId> {
+        let Some(Argument {
+            value: ArgumentValue::MathContent(content),
+            ..
+        }) = slot
+        else {
+            return None;
+        };
+        let first = match self.ast.node(*content) {
+            Node::Group {
+                children,
+                kind: GroupKind::Explicit | GroupKind::Implicit,
+                ..
+            } => *children.first()?,
+            _ => *content,
+        };
+        let Node::Scripted { base, .. } = self.ast.node(first) else {
+            return None;
+        };
+        matches!(
+            self.ast.node(*base),
+            Node::Group {
+                children,
+                kind: GroupKind::Implicit,
+                ..
+            } if children.is_empty()
+        )
+        .then_some(*base)
+    }
+
+    /// Emit an argument of a TeX primitive that must not be braced, and return
+    /// whether `slot` was one.
+    ///
+    /// The primitives in [`reads_bare_dimension`] read their dimension directly
+    /// from the input (`\kern 1pt`), and `\raise` and its variants then need a
+    /// box (`\raise 2pt \hbox {x}`); braces around either are TeX errors.
+    ///
+    /// In text mode, a letter that directly follows the dimension would extend
+    /// it, and a separating space would become part of the text, so
+    /// [`Self::visit_children`] keeps the braces there. Only the braced form,
+    /// which TeX rejects anyway, or an unwrapped group gives such a tree.
+    ///
+    /// Nothing separates `\hskip 1pt` from a following `plus`: the parser reads
+    /// the stretch of the source `\hskip 1pt plus 2pt` as letters, and compact
+    /// output gives it back to TeX unchanged.
+    fn visit_primitive_argument(
+        &mut self,
+        name: &str,
+        index: usize,
+        slot: &ArgumentSlot,
+        mode: ContentMode,
+    ) -> bool {
+        let Some(Argument {
+            kind: ArgumentKind::Mandatory,
+            value,
+            ..
+        }) = slot
+        else {
+            return false;
+        };
+        match value {
+            ArgumentValue::Dimension(value) if reads_bare_dimension(name) => {
+                self.writer.emit(
+                    mode,
+                    AtomKind::BareDimension,
+                    FragmentKind::Raw,
+                    FragmentRole::Value,
+                    Some(NodeSlot::Arg(index)),
+                    value,
+                    self.options,
+                );
+                true
+            }
+            ArgumentValue::MathContent(content)
+                if matches!(name, "raise" | "lower" | "moveleft" | "moveright") =>
+            {
+                let (node, unwrapped_group) = self.sole_node(*content);
+                if !matches!(
+                    self.ast.node(node),
+                    Node::Command { name, .. } if starts_with_box(name)
+                ) {
+                    return false;
+                }
+                self.visit_unwrapped(NodeSlot::Arg(index), node, unwrapped_group);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -279,7 +413,9 @@ impl<'a, R: Recorder> Serializer<'a, R> {
             self.options,
         );
         for (index, slot) in args.iter().enumerate() {
-            self.visit_argument_slot(index, slot, ContentMode::Math);
+            if !self.visit_primitive_argument(name, index, slot, ContentMode::Math) {
+                self.visit_argument_slot(index, slot, ContentMode::Math);
+            }
         }
         self.emit_infix_operand(NodeSlot::InfixRight, right);
     }
@@ -312,11 +448,7 @@ impl<'a, R: Recorder> Serializer<'a, R> {
                 mode: body_mode,
                 kind: GroupKind::Implicit,
             } => {
-                for (index, &child) in children.iter().enumerate() {
-                    let child_checkpoint = self.push_child(index);
-                    self.visit(child, *body_mode);
-                    self.restore_path(child_checkpoint);
-                }
+                self.visit_children(children, *body_mode);
             }
             Node::Group {
                 mode: body_mode, ..
@@ -378,14 +510,19 @@ impl<'a, R: Recorder> Serializer<'a, R> {
         subscript: Option<NodeId>,
         superscript: Option<NodeId>,
     ) {
-        let base_checkpoint = self.push_slot(NodeSlot::ScriptBase);
-        self.visit(base, ContentMode::Math);
-        self.restore_path(base_checkpoint);
+        let omit_base = self.omitted_base.take() == Some(base);
+        if !omit_base {
+            let base_checkpoint = self.push_slot(NodeSlot::ScriptBase);
+            self.visit(base, ContentMode::Math);
+            self.restore_path(base_checkpoint);
+        }
         if let Some(node) = subscript {
             self.emit_script("_", NodeSlot::Subscript, node);
         }
         if let Some(node) = superscript {
-            self.emit_superscript(node);
+            // A prime run attaches to what it follows, unless nothing precedes
+            // it in the argument.
+            self.emit_superscript(node, !omit_base || subscript.is_some());
         }
     }
 
@@ -399,11 +536,7 @@ impl<'a, R: Recorder> Serializer<'a, R> {
             "$",
             self.options,
         );
-        for (index, &child) in children.iter().enumerate() {
-            let checkpoint = self.push_child(index);
-            self.visit(child, ContentMode::Math);
-            self.restore_path(checkpoint);
-        }
+        self.visit_children(children, ContentMode::Math);
         self.writer.emit(
             ContentMode::Text,
             AtomKind::Dollar,
@@ -430,17 +563,7 @@ impl<'a, R: Recorder> Serializer<'a, R> {
         if self.options.bare_scripts
             && let Some((token, unwrapped_group)) = self.single_script_token(node)
         {
-            let slot_checkpoint = self.push_slot(slot);
-            let child_checkpoint = if unwrapped_group {
-                Some(self.push_child(0))
-            } else {
-                None
-            };
-            self.visit(token, ContentMode::Math);
-            if let Some(cp) = child_checkpoint {
-                self.restore_path(cp);
-            }
-            self.restore_path(slot_checkpoint);
+            self.visit_unwrapped(slot, token, unwrapped_group);
             self.writer.mark_unbraced_script();
             return;
         }
@@ -455,39 +578,57 @@ impl<'a, R: Recorder> Serializer<'a, R> {
         );
     }
 
-    /// Inspect the emitted shape after removing only the slot's own container.
-    ///
-    /// A bare script must reparse as exactly this token and keep its TeX
-    /// meaning. A known command qualifies only when its matched argspec has no
-    /// slots: an omitted optional, star, or delimited slot would capture the
-    /// following sibling once the closing brace is gone (`x^{\sin}[2]`).
-    /// Unknown commands may be argument-taking macros outside the knowledge
-    /// base, and a declarative switch would extend its scope past the script
-    /// (`x^{\rm} a`), so both keep their braces.
-    fn single_script_token(&self, node: NodeId) -> Option<(NodeId, bool)> {
-        let (node, unwrapped_group) = match self.ast.node(node) {
+    /// The only node of a slot's content, and whether it sits inside the slot's
+    /// own container.
+    fn sole_node(&self, content: NodeId) -> (NodeId, bool) {
+        match self.ast.node(content) {
             Node::Group {
                 children,
                 kind: GroupKind::Explicit | GroupKind::Implicit,
                 ..
             } if children.len() == 1 => (children[0], true),
-            _ => (node, false),
-        };
+            _ => (content, false),
+        }
+    }
+
+    /// Emit `node`, found by [`Self::sole_node`] in a math `slot`, without the
+    /// slot's braces.
+    fn visit_unwrapped(&mut self, slot: NodeSlot, node: NodeId, unwrapped_group: bool) {
+        let slot_checkpoint = self.push_slot(slot);
+        if unwrapped_group {
+            self.push_child(0);
+        }
+        self.visit(node, ContentMode::Math);
+        self.restore_path(slot_checkpoint);
+    }
+
+    /// Inspect the emitted shape after removing only the slot's own container.
+    ///
+    /// A bare script must reparse as exactly this token and keep its TeX
+    /// meaning. A known command qualifies only when its matched argspec has no
+    /// slots: an omitted optional, star, or delimited slot would capture the
+    /// following sibling once the closing brace is gone (`x^{\sin}[2]`). It
+    /// must also be one math character in TeX, not a macro such as `\tan`; see
+    /// [`is_single_script_token`]. A declarative switch would extend its scope
+    /// past the script (`x^{\rm} a`), and `~` expands to several tokens, so
+    /// both keep their braces.
+    fn single_script_token(&self, node: NodeId) -> Option<(NodeId, bool)> {
+        let (node, unwrapped_group) = self.sole_node(node);
         match self.ast.node(node) {
-            Node::Char(_) | Node::ActiveSpace | Node::Prime { count: 1 } => {
-                Some((node, unwrapped_group))
-            }
+            Node::Char(_) | Node::Prime { count: 1 } => Some((node, unwrapped_group)),
             Node::Command {
-                args, known: true, ..
-            } if args.is_empty() => Some((node, unwrapped_group)),
+                name,
+                args,
+                known: true,
+            } if args.is_empty() && is_single_script_token(name) => Some((node, unwrapped_group)),
             _ => None,
         }
     }
 
-    fn emit_superscript(&mut self, node: NodeId) {
+    fn emit_superscript(&mut self, node: NodeId, attach_primes: bool) {
         if let Node::Prime { count } = self.ast.node(node) {
             let checkpoint = self.push_slot(NodeSlot::Superscript);
-            self.emit_prime_marks(*count);
+            self.emit_prime_marks(*count, attach_primes);
             self.restore_path(checkpoint);
         } else {
             self.emit_script("^", NodeSlot::Superscript, node);
@@ -524,11 +665,7 @@ impl<'a, R: Recorder> Serializer<'a, R> {
             open,
             self.options,
         );
-        for (index, &child) in children.iter().enumerate() {
-            let checkpoint = self.push_child(index);
-            self.visit(child, mode);
-            self.restore_path(checkpoint);
-        }
+        self.visit_children(children, mode);
         self.writer.emit(
             mode,
             kind,
@@ -629,11 +766,7 @@ impl<'a, R: Recorder> Serializer<'a, R> {
                     );
                     return;
                 }
-                for (index, &grandchild) in children.iter().enumerate() {
-                    let child_checkpoint = self.push_child(index);
-                    self.visit(grandchild, *child_mode);
-                    self.restore_path(child_checkpoint);
-                }
+                self.visit_children(children, *child_mode);
             }
             _ => self.visit(child, content_mode),
         }
@@ -680,11 +813,7 @@ impl<'a, R: Recorder> Serializer<'a, R> {
                 kind: GroupKind::Explicit | GroupKind::Implicit,
                 mode,
             } => {
-                for (index, &child) in children.iter().enumerate() {
-                    let checkpoint = self.push_child(index);
-                    self.visit(child, *mode);
-                    self.restore_path(checkpoint);
-                }
+                self.visit_children(children, *mode);
             }
             _ => self.visit(node, ContentMode::Math),
         }
@@ -777,7 +906,7 @@ impl<'a, R: Recorder> Serializer<'a, R> {
         }
     }
 
-    fn emit_prime_marks(&mut self, count: usize) {
+    fn emit_prime_marks(&mut self, count: usize, attach: bool) {
         if count == 0 {
             return;
         }
@@ -792,19 +921,60 @@ impl<'a, R: Recorder> Serializer<'a, R> {
                 &owned
             }
         };
-        self.writer.emit_attached(
-            ContentMode::Math,
-            AtomKind::Prime,
-            FragmentKind::Character,
-            FragmentRole::Leaf,
-            None,
-            marks,
-        );
+        if attach {
+            self.writer.emit_attached(
+                ContentMode::Math,
+                AtomKind::Prime,
+                FragmentKind::Character,
+                FragmentRole::Leaf,
+                None,
+                marks,
+            );
+        } else {
+            self.writer.emit(
+                ContentMode::Math,
+                AtomKind::Prime,
+                FragmentKind::Character,
+                FragmentRole::Leaf,
+                None,
+                marks,
+                self.options,
+            );
+        }
     }
 
     pub(super) fn finish(self) -> R::Output {
         self.writer.finish()
     }
+}
+
+/// Whether `name` is a TeX primitive that reads a dimension from the input.
+///
+/// TeX reports a missing number when such a dimension starts with `{`. Every
+/// other command with a mandatory dimension (`\hspace`, `\mspace`,
+/// `\raisebox`, `\rule`) is a macro that needs the braces.
+fn reads_bare_dimension(name: &str) -> bool {
+    matches!(
+        name,
+        "above"
+            | "abovewithdelims"
+            | "hsize"
+            | "hskip"
+            | "kern"
+            | "lower"
+            | "mkern"
+            | "moveleft"
+            | "moveright"
+            | "mskip"
+            | "raise"
+    )
+}
+
+/// Whether `name` is, or expands to, a TeX box primitive, the only thing that
+/// `\raise` and its variants accept after the dimension. `\mbox` and
+/// `\raisebox` start with other tokens.
+fn starts_with_box(name: &str) -> bool {
+    matches!(name, "clap" | "hbox" | "llap" | "rlap" | "vbox" | "vtop")
 }
 
 /// Whether a `\genfrac` command has no delimiter on either side.

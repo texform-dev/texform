@@ -29,8 +29,8 @@ pub enum Style {
     /// Explicit token spacing, byte-stable across releases.
     #[default]
     Spaced,
-    /// Lexically required spaces, and unbraced scripts for single tokens that
-    /// take no arguments and switch no state (`x_i`, `x^\alpha`).
+    /// Lexically required spaces, and unbraced scripts for single characters
+    /// and symbols that TeX reads as one token (`x_i`, `x^\alpha`).
     /// Layout may improve across releases while preserving parsed structure.
     Compact,
 }

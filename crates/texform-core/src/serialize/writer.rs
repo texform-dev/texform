@@ -32,6 +32,9 @@ pub(super) enum AtomKind {
     /// Raw fragment (dimension, column spec, environment name, etc.) that must
     /// not be token-spaced
     RawFragment,
+    /// Dimension written without braces. It ends in a unit or a length control
+    /// word, and either would absorb a following letter.
+    BareDimension,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -371,7 +374,8 @@ impl<R: Recorder> AtomWriter<R> {
         }
     }
 
-    /// `true` when `first_byte` would extend an unterminated ASCII control word.
+    /// `true` when `first_byte` would extend an unterminated ASCII control word
+    /// or the unit of a bare dimension.
     ///
     /// The lexer treats `\` plus consecutive ASCII letters as one control word
     /// and `\` plus a single other character as a finished control symbol.
@@ -385,17 +389,20 @@ impl<R: Recorder> AtomWriter<R> {
     }
 
     /// A control-sequence atom always starts with `\`, so its last byte
-    /// decides. Delimiter tokens (`\langle` after `\left`) and raw fragments
-    /// (error snippets such as `\frac`) may also end in a control word, but
-    /// they may equally be a plain character or ordinary letters (`(`, a
-    /// dimension, an environment name). For those, scan the trailing letter
-    /// run and require an odd backslash run before it: `\\b` is the control
-    /// symbol `\\` followed by a letter, not a control word.
+    /// decides, as it does for a bare dimension. Delimiter tokens (`\langle`
+    /// after `\left`) and raw fragments (error snippets such as `\frac`) may
+    /// also end in a control word, but they may equally be a plain character or
+    /// ordinary letters (`(`, a dimension, an environment name). For those, scan
+    /// the trailing letter run and require an odd backslash run before it:
+    /// `\\b` is the control symbol `\\` followed by a letter, not a control
+    /// word.
     #[inline]
     fn ends_unterminated_control_word(&self) -> bool {
         let bytes = self.output.as_bytes();
         match self.previous {
-            Some(AtomKind::ControlSequence) => bytes.last().is_some_and(u8::is_ascii_alphabetic),
+            Some(AtomKind::ControlSequence | AtomKind::BareDimension) => {
+                bytes.last().is_some_and(u8::is_ascii_alphabetic)
+            }
             Some(AtomKind::DelimiterToken | AtomKind::RawFragment) => {
                 let name_start = bytes
                     .iter()

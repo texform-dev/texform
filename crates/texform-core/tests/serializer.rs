@@ -1814,7 +1814,17 @@ fn compact_style_keeps_lexical_boundaries_and_readable_scripts() {
         (r"x_{\{}y+x_{\%}2", r"x_\{ y+x_\% 2"),
         (r"\Gamma_{\prime}", r"\Gamma_\prime"),
         // A bare declarative switch would apply beyond the script in TeX.
-        (r"x_{~}y+x_{\displaystyle}", r"x_~ y+x_{\displaystyle}"),
+        (r"x_{\displaystyle}", r"x_{\displaystyle}"),
+        // LaTeX macros and the spacing character `~` are not single tokens.
+        (
+            r"x_{~}+x_{\tan}+x_{\dots}+x_{\,}+x_{\not}",
+            r"x_{~}+x_{\tan}+x_{\dots}+x_{\,}+x_{\not}",
+        ),
+        // Neither are some symbols.
+        (
+            r"x_{\leq}^{\downarrow}+x_{\neq}^{\cdots}",
+            r"x_\leq^\downarrow+x_{\neq}^{\cdots}",
+        ),
         (
             r"x^{\frac{a}{b}}+x_{ij}+x^{}",
             r"x^{\frac{a}{b}}+x_{ij}+x^{}",
@@ -1832,6 +1842,113 @@ fn compact_style_keeps_lexical_boundaries_and_readable_scripts() {
         let tokenized = serialize_fragmented_with(&ast, &options);
         assert_eq!(tokenized.latex, output);
         assert_fragment_contract(&tokenized);
+    }
+}
+
+#[test]
+fn primitives_write_bare_dimensions_and_boxes() {
+    for (source, spaced, compact) in [
+        (r"a\kern{1pt}b", r"a \kern 1pt b", r"a\kern1pt b"),
+        (
+            r"\kern\parindent x",
+            r"\kern \parindent x",
+            r"\kern\parindent x",
+        ),
+        (
+            r"\mkern-.5mu 2\hskip2 true cm\alpha",
+            r"\mkern -.5mu 2 \hskip 2truecm \alpha",
+            r"\mkern-.5mu2\hskip2truecm\alpha",
+        ),
+        (r"a\above 1pt b", r"a \above 1pt b", r"a\above1pt b"),
+        (
+            r"a\abovewithdelims()1pt b",
+            r"a \abovewithdelims ( ) 1pt b",
+            r"a\abovewithdelims()1pt b",
+        ),
+        // The box after `\raise` must not be braced either.
+        (
+            r"\raise{2pt}{\hbox{x}}y",
+            r"\raise 2pt \hbox {x} y",
+            r"\raise2pt\hbox{x}y",
+        ),
+        (
+            r"\lower 2pt\mbox{x}",
+            r"\lower 2pt { \mbox {x} }",
+            r"\lower2pt{\mbox{x}}",
+        ),
+        // Macros need the braces.
+        (
+            r"\hspace{1pt}\raisebox{1pt}{x}",
+            r"\hspace {1pt} \raisebox {1pt} {x}",
+            r"\hspace{1pt}\raisebox{1pt}{x}",
+        ),
+        // Text keeps the space after a dimension; a letter without one would
+        // extend the unit, so that form, which TeX rejects, keeps its braces.
+        (
+            r"\text{a\kern 1pt b}",
+            r"\text {a\kern1pt b}",
+            r"\text{a\kern1pt b}",
+        ),
+        (
+            r"\text{a\kern{1pt}b}",
+            r"\text {a\kern{1pt}b}",
+            r"\text{a\kern{1pt}b}",
+        ),
+    ] {
+        let ast = parse_to_ast(source);
+        for (style, expected) in [(Style::Spaced, spaced), (Style::Compact, compact)] {
+            let options = style.into();
+            let result = serialize_fragmented_with(&ast, &options);
+            assert_eq!(result.latex, expected, "{source}");
+            assert_eq!(serialize_with(&ast, &options), expected, "{source}");
+            assert_fragment_contract(&result);
+            assert_eq!(
+                serialize_with(&parse_to_ast(expected), &options),
+                expected,
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sideset_scripts_omit_only_a_base_missing_from_the_source() {
+    for (source, spaced, compact) in [
+        (
+            r"\sideset{_a^b}{_{m}}\prod",
+            r"\sideset { _ { a } ^ { b } } { _ { m } } { \prod }",
+            r"\sideset{_a^b}{_m}{\prod}",
+        ),
+        (
+            r"\sideset{}{'}\sum",
+            r"\sideset { } { ' } { \sum }",
+            r"\sideset{}{'}{\sum}",
+        ),
+        // `{}_m` is placed differently from `_m` here.
+        (
+            r"\sideset{}{{}_m}\sum",
+            r"\sideset { } { { } _ { m } } { \sum }",
+            r"\sideset{}{{}_m}{\sum}",
+        ),
+        // The third argument and other commands keep the empty base.
+        (
+            r"\sideset{}{}{_m}\sqrt{_m}",
+            r"\sideset { } { } { { } _ { m } } \sqrt { { } _ { m } }",
+            r"\sideset{}{}{{}_m}\sqrt{{}_m}",
+        ),
+    ] {
+        let ast = parse_to_ast(source);
+        for (style, expected) in [(Style::Spaced, spaced), (Style::Compact, compact)] {
+            let options = style.into();
+            let result = serialize_fragmented_with(&ast, &options);
+            assert_eq!(result.latex, expected, "{source}");
+            assert_fragment_contract(&result);
+            assert_eq!(
+                serialize_with(&parse_to_ast(expected), &options),
+                expected,
+                "{source}"
+            );
+        }
     }
 }
 
@@ -1871,9 +1988,18 @@ fn compact_script_keeps_braces_around_commands_with_argument_slots() {
             AllowedMode::Math,
             "s o",
         ))
+        .item(support::command_item(
+            "plain",
+            CommandKind::Prefix,
+            AllowedMode::Math,
+            "",
+        ))
         .build()
         .unwrap();
     let options = Style::Compact.into();
+    // A runtime command may be a macro even when it takes no arguments.
+    let plain = parse_to_ast_with_context(&ctx, r"x_{\plain}");
+    assert_eq!(serialize_with(&plain, &options), r"x_{\plain}");
     // Without braces, the omitted star and optional slots would take `*` and
     // `[a]`; braces stay even when the sibling could not be captured.
     for source in [

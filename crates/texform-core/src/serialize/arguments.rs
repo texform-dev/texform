@@ -371,13 +371,7 @@ impl<'a, R: Recorder> Serializer<'a, R> {
                     children,
                     kind: GroupKind::Implicit,
                     ..
-                } => {
-                    for (index, &child) in children.iter().enumerate() {
-                        let child_checkpoint = self.push_child(index);
-                        self.visit(child, content_mode);
-                        self.restore_path(child_checkpoint);
-                    }
-                }
+                } => self.visit_children(children, content_mode),
                 _ => self.visit(child, content_mode),
             }
             self.restore_path(slot_checkpoint);
@@ -511,11 +505,7 @@ impl<'a, R: Recorder> Serializer<'a, R> {
                 kind: GroupKind::Explicit | GroupKind::Implicit,
                 ..
             } => {
-                for (index, &child) in children.iter().enumerate() {
-                    let checkpoint = self.push_child(index);
-                    self.visit(child, ContentMode::Text);
-                    self.restore_path(checkpoint);
-                }
+                self.visit_children(children, ContentMode::Text);
             }
             _ => self.visit(node, ContentMode::Text),
         }
@@ -674,13 +664,7 @@ impl<'a, R: Recorder> Serializer<'a, R> {
                 children,
                 kind: GroupKind::Explicit | GroupKind::Implicit,
                 mode: child_mode,
-            } => {
-                for (index, &child) in children.iter().enumerate() {
-                    let checkpoint = self.push_child(index);
-                    self.visit(child, *child_mode);
-                    self.restore_path(checkpoint);
-                }
-            }
+            } => self.visit_children(children, *child_mode),
             _ => self.visit(node, mode),
         }
     }

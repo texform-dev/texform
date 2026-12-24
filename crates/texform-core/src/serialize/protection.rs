@@ -24,6 +24,7 @@ impl<'a> Serializer<'a, NoopRecorder> {
             options,
             writer: AtomWriter::with_capacity(NoopRecorder, 32),
             protection,
+            omitted_base: None,
         }
     }
 }

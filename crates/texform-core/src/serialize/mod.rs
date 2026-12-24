@@ -21,10 +21,11 @@
 //! a separate decision that no option can remove. Control-word separation
 //! combines the previous atom's identity with the emitted ending and the next
 //! character, following the lexer's ASCII command names; it covers control
-//! sequences, `\left` / `\right` delimiters such as `\langle`, and error
-//! snippets. In math mode, a control sequence also stays separated from a
-//! sibling `[` or `*`, which could otherwise be absorbed as an optional or
-//! star argument (`\\ [6pt]`). Text mode adds no other spaces.
+//! sequences, `\left` / `\right` delimiters such as `\langle`, error
+//! snippets, and dimensions written without braces. In math mode, a control
+//! sequence also stays separated from a sibling `[` or `*`, which could
+//! otherwise be absorbed as an optional or star argument (`\\ [6pt]`). Text
+//! mode adds no other spaces.
 //!
 //! A few wrapper/scalar helpers still append a preformatted space directly
 //! (empty padded groups). That byte is part of the
@@ -37,6 +38,7 @@ mod emit;
 mod fragments;
 mod options;
 mod protection;
+mod script_tokens;
 mod writer;
 
 #[cfg(test)]
