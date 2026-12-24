@@ -204,7 +204,7 @@ fn record_insert(summary: &mut MutationSummary, item: &ContextItem) {
 pub enum KnowledgeBaseBuildError {
     /// A requested package name is not a built-in package.
     PackageLoad(PackageLoadError),
-    /// An item name cannot be produced by the LaTeX lexer, so the parser could never match it.
+    /// The parser could never match an item with this name: the lexer cannot produce it, or the parser reads it as syntax.
     InvalidName {
         /// The rejected item name.
         name: String,
@@ -299,8 +299,10 @@ impl KnowledgeBaseBuilder {
     ///
     /// # Errors
     ///
-    /// Returns [`KnowledgeBaseBuildError`] for an unknown package, an item
-    /// name the lexer cannot produce, or an invalid argument specification.
+    /// Returns [`KnowledgeBaseBuildError`] for an unknown package, an invalid
+    /// argument specification, or an item name the parser would never look up:
+    /// one the lexer cannot produce, a command named `end`, or a command named
+    /// `left`, `right`, or `begin` that is allowed in math mode.
     pub fn build(self) -> Result<KnowledgeBase, KnowledgeBaseBuildError> {
         let names = self
             .packages
@@ -319,8 +321,18 @@ impl KnowledgeBaseBuilder {
             match op {
                 BuilderOp::Insert(item) => {
                     let valid_name = match &item {
-                        ContextItem::Command(_) => {
-                            crate::document::conformance::valid_command_name(item.name())
+                        ContextItem::Command(command) => {
+                            // The parser consumes these names as syntax before
+                            // it consults the catalog of the given mode.
+                            let reserved = match command.name.as_str() {
+                                "end" => true,
+                                "left" | "right" | "begin" => {
+                                    command.allowed_mode.allows(ContentMode::Math)
+                                }
+                                _ => false,
+                            };
+                            !reserved
+                                && crate::document::conformance::valid_command_name(item.name())
                         }
                         ContextItem::DelimiterControl(_) => {
                             crate::document::conformance::valid_control_name(item.name())

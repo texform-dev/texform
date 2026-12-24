@@ -229,6 +229,40 @@ fn knowledge_base_builder_reports_invalid_items_and_packages() {
             Err(KnowledgeBaseBuildError::InvalidName { name: rejected }) if rejected == name
         ));
     }
+    // The parser reads these names as syntax before any lookup: `\end` in both
+    // modes, the others only in math mode.
+    for (name, text_allowed) in [
+        ("end", false),
+        ("left", true),
+        ("right", true),
+        ("begin", true),
+    ] {
+        for (mode, accepted) in [
+            (AllowedMode::Math, false),
+            (AllowedMode::Both, false),
+            (AllowedMode::Text, text_allowed),
+        ] {
+            let result = build_with(CommandItem::new(name, CommandKind::Prefix, mode, "m"));
+            match result {
+                Ok(_) => assert!(accepted, "{name} in {mode:?} should be rejected"),
+                Err(KnowledgeBaseBuildError::InvalidName { name: rejected }) => {
+                    assert!(!accepted, "{name} in {mode:?} should be accepted");
+                    assert_eq!(rejected, name);
+                }
+                Err(error) => panic!("unexpected error for {name}: {error}"),
+            }
+        }
+    }
+    // `\middle` is looked up like any other command.
+    assert!(
+        build_with(CommandItem::new(
+            "middle",
+            CommandKind::Prefix,
+            AllowedMode::Math,
+            "m:D"
+        ))
+        .is_ok()
+    );
     assert!(matches!(
         KnowledgeBase::builder()
             .packages(&["missing-package"])
