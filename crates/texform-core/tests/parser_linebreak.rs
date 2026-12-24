@@ -305,3 +305,66 @@ fn test_amsmath_and_top_level_linebreak_keep_spaced_bracket_as_content() {
         assert_eq!(parse_and_serialize(&ctx, &serialized), serialized);
     }
 }
+
+#[test]
+fn linebreak_followed_directly_by_a_non_length_bracket_is_an_error() {
+    let ctx = ParseContext::from_packages(&["ams", "base", "textmacros"]);
+
+    for src in [
+        r"\begin{array}{c}a\\[a]b\end{array}",
+        r"\begin{aligned}a\\*[a,b]\end{aligned}",
+        r"\begin{aligned}a\\[1,2,3]\end{aligned}",
+        r"\begin{aligned}a\\[2x]\end{aligned}",
+        r"\begin{aligned}a\\[0]\end{aligned}",
+        r"\begin{aligned}a\\[0,1)\end{aligned}",
+        r"\text{a\\[b]c}",
+    ] {
+        let output = ctx.parse(src, &ParseConfig::STRICT);
+        assert!(output.document().is_none(), "{src} should fail");
+
+        let output = ctx.parse(src, &ParseConfig::LENIENT);
+        assert_eq!(output.diagnostics.len(), 1, "{src}");
+        assert!(
+            output.diagnostics[0]
+                .message
+                .contains("must be a dimension"),
+            "{src}: {}",
+            output.diagnostics[0].message
+        );
+    }
+
+    // Recovery replaces only the row break, so later rows are still checked.
+    let output = ctx.parse(
+        r"\begin{array}{c}a\\[a]b\\\hspace{x}\end{array}",
+        &ParseConfig::LENIENT,
+    );
+    assert_eq!(output.diagnostics.len(), 2, "{:?}", output.diagnostics);
+}
+
+#[test]
+fn linebreak_keeps_valid_but_unsupported_tex_lengths_as_content() {
+    let ctx = ParseContext::from_packages(&["ams", "base"]);
+
+    for spacing in [
+        "",
+        "1pt plus 4pt",
+        "2bp",
+        "0.3Em",
+        "- 2pt",
+        "{1pt}",
+        r"\dimexpr 1pt+2pt\relax",
+        r"-\dp\strutbox",
+        r"1.5\ht0",
+    ] {
+        let src = format!(r"\begin{{aligned}}a\\[{spacing}]b\end{{aligned}}");
+        let output = ctx.parse(&src, &ParseConfig::LENIENT);
+        assert!(
+            output.diagnostics.is_empty(),
+            "unexpected diagnostics for {src}: {:?}",
+            output.diagnostics
+        );
+        let syntax = output.document().expect("document").to_syntax();
+        let args = extract_command_args(&syntax, "\\").expect("linebreak");
+        assert!(args[1].is_none(), "{src}");
+    }
+}

@@ -28,7 +28,9 @@ pub use context::{
 };
 pub(crate) use grammar::escaped_symbol_char;
 pub(crate) use grammar::scalar::validate_scalar_argument;
-pub use grammar::scalar::{is_backtracking_optional_scalar, optional_scalar_reads};
+pub use grammar::scalar::{
+    is_backtracking_optional_scalar, optional_scalar_reads, row_break_rejects,
+};
 #[doc(hidden)]
 pub use infix_scope::{InfixScopeViolation, check_no_crossing_infix_boundaries};
 pub use result::{

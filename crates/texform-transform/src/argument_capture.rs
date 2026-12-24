@@ -28,7 +28,7 @@ use crate::ast::{
     ArgumentSlot, Ast, ContentMode, GroupKind, Node, NodeId, Slot, arg_slot_is_omitted,
 };
 use crate::knowledge::{ArgForm, Catalog, DelimiterToken};
-use crate::parse::{is_backtracking_optional_scalar, optional_scalar_reads};
+use crate::parse::{is_backtracking_optional_scalar, optional_scalar_reads, row_break_rejects};
 use texform_knowledge::specs::ParsedArgSpec;
 
 /// Whether the nearest node of `before`, walked backwards from a boundary, is
@@ -77,18 +77,18 @@ pub(crate) fn boundary_captures<'a, 'r>(
     let Some(record) = cat.lookup_command(name) else {
         return false;
     };
-    // In math mode the serializer always writes a space between a control
-    // sequence and a following `[` or `*`, as in `\\ *`.
-    let serialized_space = mode == ContentMode::Math;
     trailing_slots_capture(
         ast,
         catalog(ContentMode::Math),
         &record.argspec,
         args,
         after,
-        after_end.rejects_unclosed_bracket(ast),
-        after_space,
-        serialized_space,
+        CaptureContext {
+            unclosed_rejected: after_end.rejects_unclosed_bracket(ast),
+            after_space,
+            serialized_space: mode == ContentMode::Math,
+            row_break: name.as_str() == "\\",
+        },
     )
 }
 
@@ -131,17 +131,18 @@ pub(crate) fn environment_captures_in<'a, 'r>(
     let Some(record) = catalog(mode).lookup_env(name) else {
         return false;
     };
-    // The body follows `\begin{name}`'s closing brace, not a control
-    // sequence, so the serializer adds no space before it.
     trailing_slots_capture(
         ast,
         catalog(ContentMode::Math),
         &record.argspec,
         args,
         body,
-        body_end.rejects_unclosed_bracket(ast),
-        false,
-        false,
+        CaptureContext {
+            unclosed_rejected: body_end.rejects_unclosed_bracket(ast),
+            // The body follows `\begin{name}`'s closing brace, not a control
+            // sequence, so the serializer adds no space before it.
+            ..CaptureContext::default()
+        },
     )
 }
 
@@ -459,25 +460,40 @@ fn separate_after<'r>(
     Some(group)
 }
 
+/// What surrounds the tokens that [`trailing_slots_capture`] checks.
+#[derive(Clone, Copy, Default)]
+struct CaptureContext {
+    /// A `[` that nothing after the boundary closes stays a literal bracket for
+    /// backtracking optional scalar slots; see
+    /// [`AfterEnd::rejects_unclosed_bracket`].
+    unclosed_rejected: bool,
+    /// The source has a space at the boundary.
+    after_space: bool,
+    /// The serializer writes a space between the command and a following `[` or
+    /// `*`, as it does after a control sequence in math mode (`\\ *`).
+    serialized_space: bool,
+    /// The arguments belong to `\\`, where the parser reports an unread `[`
+    /// that follows directly instead of leaving it as content.
+    row_break: bool,
+}
+
 /// Whether arguments after the last supplied slot in `args` could take the
-/// first non-space token of `after`.
-///
-/// With `serialized_space`, a following `[` or `*` counts as preceded by a
-/// space, which the serializer writes there in math mode, so a slot that
-/// rejects a leading space cannot take it. With `unclosed_rejected`, a `[`
-/// that no node of `after` closes stays a literal bracket for backtracking
-/// optional scalar slots; see [`AfterEnd::rejects_unclosed_bracket`].
-#[allow(clippy::too_many_arguments)]
+/// first non-space token of `after`. A slot that rejects a leading space cannot
+/// take a token after a space, written in the source or by the serializer.
 fn trailing_slots_capture<'a>(
     ast: &Ast,
     math_catalog: &Catalog,
     spec: &ParsedArgSpec,
     args: &[ArgumentSlot],
     after: impl Iterator<Item = &'a NodeId>,
-    unclosed_rejected: bool,
-    mut after_space: bool,
-    serialized_space: bool,
+    context: CaptureContext,
 ) -> bool {
+    let CaptureContext {
+        unclosed_rejected,
+        mut after_space,
+        serialized_space,
+        row_break,
+    } = context;
     let mut after = after.copied();
     let Some(next) = after.find(|&node| {
         let space = is_whitespace_text(ast, node);
@@ -519,9 +535,10 @@ fn trailing_slots_capture<'a>(
                 && match bracket.get_or_insert_with(|| bracket_content(ast, next, after.by_ref())) {
                     BracketContent::Text(text) => {
                         optional_scalar_reads(slot, text, math_catalog) == Some(false)
+                            && !(row_break && row_break_rejects(text))
                     }
-                    BracketContent::NonScalar => true,
-                    BracketContent::Unclosed => unclosed_rejected,
+                    BracketContent::NonScalar => !row_break,
+                    BracketContent::Unclosed => unclosed_rejected && !row_break,
                     BracketContent::Unknown => false,
                 };
             if rejects {
@@ -1537,6 +1554,8 @@ mod tests {
                 (&parse_ctx, r"\text{\ldots{} and}"),
                 (&parse_ctx, r"\text{{\ldots} and}"),
                 (&parse_ctx, r"\begin{aligned}{}[a]\end{aligned}"),
+                (&parse_ctx, r"\text{a\\{}[b]}"),
+                (&parse_ctx, r"\text{a\\{}[$x$]}"),
                 (&physics, r"\ln{}[2]x"),
                 (&physics, r"{\curl\div}[a]"),
                 (&physics, r"{\grad}{}^{\prime 2}"),
@@ -1551,14 +1570,15 @@ mod tests {
 
     /// FlattenGroups unwraps a group holding an unclosed `[` when the
     /// enclosing sequence ends where no scalar slot can close it, and keeps
-    /// the braces when a `]` or `\right` follows.
+    /// the braces when a `]` or `\right` follows or the command is `\\`.
     #[test]
     fn flatten_groups_unwraps_unclosed_brackets_only_where_no_slot_can_close_them() {
         let parse_ctx = ParseContext::from_packages(DEFAULT);
         let corpus = engine(&parse_ctx, Profile::Corpus);
         for (source, expected) in [
             (r"\MoveEqLeft{[1.5}", r"\MoveEqLeft [ 1 . 5"),
-            (r"\text{a\\{[1pt}}", r"\text {a\\[1pt}"),
+            // `\\` followed directly by an unclosed `[` is a parse error.
+            (r"\text{a\\{[1pt}}", r"\text {a\\{[1pt}}"),
             (r"\MoveEqLeft{[1.5}]", r"\MoveEqLeft { [ 1 . 5 } ]"),
             (r"\text{a\\{[1pt}]}", r"\text {a\\{[1pt}]}"),
             (

@@ -332,6 +332,61 @@ pub(super) fn parse_dimension_slice(
     Ok(value)
 }
 
+/// Whether TeX cannot read `tokens`, the content of a `\\[...]` row break, as
+/// a length.
+///
+/// Only clear errors count: `[a,b]`, a number without a unit, or an unknown
+/// unit. Valid TeX lengths that [`parse_dimension_cursor`] does not support,
+/// such as `1pt plus 4pt` or `\dimexpr...\relax`, are not invalid, nor is empty
+/// content, which MathJax accepts.
+pub(super) fn is_invalid_row_break_spacing(tokens: &[Token<'_>]) -> bool {
+    const UNIT_KEYWORDS: [&str; 16] = [
+        "em", "ex", "pt", "pc", "px", "in", "cm", "mm", "mu", "bp", "dd", "cc", "sp", "nd", "nc",
+        "true",
+    ];
+
+    let is_space = |token: &Token<'_>| *token == Token::Whitespaces;
+    let is_number_char = |token: &Token<'_>| matches!(token, Token::Char(c) if c.is_ascii_digit() || matches!(c, '.' | ','));
+    if tokens.iter().all(is_space) {
+        return false;
+    }
+    let mut rest = tokens
+        .iter()
+        .skip_while(|token| is_space(token) || matches!(token, Token::Char('+' | '-')))
+        .peekable();
+    match rest.peek() {
+        Some(token) if is_number_char(token) => {}
+        // A register or macro, a braced length, or a TeX character code,
+        // octal, or hexadecimal number.
+        Some(Token::ControlSeq(_) | Token::LBrace | Token::Char('`' | '"') | Token::Prime(_)) => {
+            return false;
+        }
+        _ => return true,
+    }
+    let mut unit = rest
+        .skip_while(|token| is_number_char(token))
+        .skip_while(|token| is_space(token))
+        .peekable();
+    if matches!(unit.peek(), Some(Token::ControlSeq(_))) {
+        return false;
+    }
+    let unit: String = unit
+        .map_while(|token| match token {
+            Token::Char(c) if c.is_ascii_alphabetic() => Some(c.to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    !UNIT_KEYWORDS
+        .iter()
+        .any(|keyword| unit.starts_with(keyword))
+}
+
+/// Whether the parser rejects `\\[content]` as an invalid row break.
+pub fn row_break_rejects(content: &str) -> bool {
+    let tokens: Result<Vec<_>, _> = Token::lexer(content).collect();
+    tokens.map_or(true, |tokens| is_invalid_row_break_spacing(&tokens))
+}
+
 /// Parse a registered math delimiter (or `.` -> [`Delimiter::None`]) from
 /// `cursor` against `math_catalog`.
 fn parse_delimiter_cursor_in(

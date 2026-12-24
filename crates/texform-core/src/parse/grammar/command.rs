@@ -10,6 +10,8 @@ use crate::parse::diagnostics;
 use crate::parse::parser::{PResult, ParseAbort, RecoveryHint, TokenParser};
 use crate::parse::result::Span;
 
+use super::scalar;
+
 /// Map the seven TeX escaped symbol control sequences to their literal characters.
 #[inline]
 pub(crate) fn escaped_symbol_char(name: &str) -> Option<char> {
@@ -280,6 +282,14 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             .parse_argument_slots(args_spec, context_label, allow_row_break_opt_space)
             .map_err(downgrade_inner_arg_abort)?;
 
+        if spelling == "\\"
+            && matches!(args.last(), Some(None))
+            && self.cursor.peek() == Some(Token::LBracket)
+            && let Some(error) = self.reject_row_break_bracket(cmd_start_pos)
+        {
+            return error;
+        }
+
         let span = self.cursor.span_of_range(cmd_start_pos..self.cursor.pos());
         let node = if is_declarative {
             Node::Declarative { name, args }
@@ -291,6 +301,44 @@ impl<'tok, 'src, 'ctx> TokenParser<'tok, 'src, 'ctx> {
             }
         };
         Ok(self.alloc_node(node, span))
+    }
+
+    /// Report a `[` right after `\\` that the optional length slot left unread
+    /// and that TeX, MathJax, and KaTeX all reject: they read it as the row
+    /// spacing, so it is not row content.
+    ///
+    /// Returns `None` when the bracket is content: after a space, or when it
+    /// may hold a length the parser does not support (see
+    /// [`scalar::is_invalid_row_break_spacing`]). The recovered `Error` node
+    /// covers only the row break, so later rows are still parsed.
+    #[inline(never)]
+    fn reject_row_break_bracket(&mut self, cmd_start_pos: usize) -> Option<PResult<NodeId>> {
+        let open_pos = self.cursor.pos();
+        if self.cursor.tokens_slice()[open_pos - 1] == Token::Whitespaces {
+            return None;
+        }
+        match self.cursor.scan_bracketed(false) {
+            Ok(range) => {
+                let tokens = &self.cursor.tokens_slice()[range.inner];
+                if !scalar::is_invalid_row_break_spacing(tokens) {
+                    self.cursor.set_pos(open_pos);
+                    return None;
+                }
+            }
+            Err(_) => self.cursor.set_pos(open_pos + 1),
+        }
+
+        const MESSAGE: &str = r"bracket argument to \\ must be a dimension";
+        let bracket_span = self.cursor.span_of_range(open_pos..self.cursor.pos());
+        self.emit_diag(diagnostics::argument_validation(MESSAGE, bracket_span));
+        if self.config.abort_on_error {
+            return Some(Err(ParseAbort {
+                hint: RecoveryHint::Skip,
+            }));
+        }
+        let span = self.cursor.span_of_range(cmd_start_pos..self.cursor.pos());
+        let snippet = self.slice_snippet(span);
+        Some(Ok(self.alloc_error(MESSAGE.to_owned(), snippet, span)))
     }
 
     /// Handle an unrecognized control sequence according to `config.reject_unknown`.
