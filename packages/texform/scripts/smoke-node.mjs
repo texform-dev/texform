@@ -443,7 +443,9 @@ const basePackage = packages.find((info) => info.name === "base");
 if (
   !basePackage ||
   basePackage.commands <= 0 ||
-  basePackage.environments <= 0
+  basePackage.environments <= 0 ||
+  basePackage.characters <= 0 ||
+  basePackage.delimiters <= 0
 ) {
   throw new Error("listPackages should report base with record counts");
 }

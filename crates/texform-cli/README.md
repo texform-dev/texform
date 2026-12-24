@@ -40,7 +40,7 @@ texform [--packages <a,b,...>] <COMMAND> [OPTIONS]
 | [`normalize`](#texform-normalize) | Normalize formulas with a transform profile |
 | [`parse`](#texform-parse) | Parse formulas and inspect their syntax trees |
 | [`fragments`](#texform-fragments) | Split the spaced serialization of formulas into typed fragments |
-| [`info`](#texform-info) | Show knowledge-base records for a control sequence or an environment |
+| [`info`](#texform-info) | Show knowledge-base records for a control sequence, a Unicode character, or an environment |
 | [`packages`](#texform-packages) | List the built-in knowledge packages |
 | [`argspec validate`](#texform-argspec-validate) | Check an xparse-style argument specification |
 | [`serve`](#texform-serve-normalizer-protocol-v1) | Serve the normalizer protocol to another process |
@@ -168,13 +168,15 @@ Offsets refer to the spaced serialization, or the normalized serialization when 
 texform info '\frac'
 texform info --env align
 texform info --mode text '\textbf'
+texform info 'α'
 ```
 
 Looks up a name in the knowledge base of the loaded packages, in math mode unless `--mode text` is given.
 
 - A control sequence such as `\frac` shows its command record and, when one exists, its character record. Character commands such as `\alpha` have both: the character record gives the Unicode value, and the command record shows that the name parses as a command without arguments. A few names, such as `\div` with `physics` loaded, are an ordinary command in one package and a character in another. When both records are shown, a note identifies the command record as the one used for parsing; the character record is separate metadata.
 - `--env NAME` shows an environment record.
-- A name that is neither a control sequence nor used with `--env` is a usage error. Characters are looked up by their control-sequence name; there is no lookup by Unicode character.
+- A single non-ASCII character such as `α` shows every character and delimiter record whose Unicode value is that character. These are the raw records: when a package redefines a name, as `physics` does with `\div`, look the name up to see the command used for parsing. Command records carry no Unicode value, so symbols defined only as commands, such as the `textcomp` ones, are not found this way.
+- Any other name without a backslash or `--env` is a usage error.
 
 When nothing is found, the exit status is `1`.
 
@@ -195,23 +197,40 @@ package:   base
 Parsing uses the command record above. The character record is separate metadata.
 ```
 
+```console
+$ texform --packages base,upgreek info 'α'
+character: \alpha
+unicode:   α
+mode:      math
+variant:   italic
+package:   base
+
+character: \upalpha
+unicode:   α
+mode:      math
+variant:   normal
+package:   upgreek
+```
+
 ### `texform packages`
+
+Lists the built-in packages with the number of records each one defines.
 
 ```console
 $ texform packages
-ams         35 commands, 28 environments
-base        270 commands, 7 environments
-bboldx      12 commands, 0 environments
-boldsymbol  1 command, 0 environments
-braket      11 commands, 0 environments
-cancel      4 commands, 0 environments
-color       5 commands, 0 environments
-extpfeil    5 commands, 0 environments
-mathtools   79 commands, 29 environments
-physics     182 commands, 1 environment
-textcomp    117 commands, 0 environments
-textmacros  78 commands, 0 environments
-upgreek     0 commands, 0 environments
+ams         45 commands, 28 environments, 241 characters, 8 delimiters
+base        275 commands, 7 environments, 213 characters, 42 delimiters
+bboldx      12 commands, 0 environments, 168 characters, 0 delimiters
+boldsymbol  1 command, 0 environments, 0 characters, 0 delimiters
+braket      10 commands, 0 environments, 0 characters, 0 delimiters
+cancel      4 commands, 0 environments, 0 characters, 0 delimiters
+color       5 commands, 0 environments, 0 characters, 0 delimiters
+extpfeil    5 commands, 0 environments, 0 characters, 0 delimiters
+mathtools   79 commands, 29 environments, 0 characters, 2 delimiters
+physics     182 commands, 1 environment, 10 characters, 0 delimiters
+textcomp    117 commands, 0 environments, 0 characters, 0 delimiters
+textmacros  78 commands, 0 environments, 0 characters, 0 delimiters
+upgreek     0 commands, 0 environments, 41 characters, 0 delimiters
 ```
 
 ### `texform argspec validate`
@@ -236,15 +255,16 @@ valid: 3 arguments
 | `parse` | `{"ok":true,"syntax":object,"diagnostics":[object]}` |
 | `fragments` | `[{"text","start_byte","end_byte","kind","role","node_path","slot","mode"}]` |
 | Any formula command, on failure | `{"ok":false,"error":{"kind","message","diagnostics"},"syntax"?:object}` |
-| `info` | `{"command"?:object,"character"?:object,"environment"?:object}`, or `null` when nothing is found |
-| `packages` | `[{"name","commands","environments"}]` on one line |
+| `info`, by name | `{"command"?:object,"character"?:object,"environment"?:object}`, or `null` when nothing is found |
+| `info`, by Unicode character | `{"characters":[object],"delimiters":[object]}`, or `null` when nothing is found |
+| `packages` | `[{"name","commands","environments","characters","delimiters"}]` on one line |
 | `argspec validate` | `{"valid","error","arg_count","parsed"}` |
 
 - `error.kind` is `parse` (the formula did not parse into a complete tree), `transform` (a normalization step failed), or `internal` (an internal error, including a panic inside TeXForm, which fails only that formula). `error.diagnostics` lists parse diagnostics for `parse` failures and is empty otherwise; each diagnostic has `kind`, `message`, `span` (`start` and `end` byte offsets into the formula), `expected`, `found`, and `contexts`. Failures carry `syntax` only from `parse`, and only when a partial document exists.
 - `syntax` is the serialized `SyntaxNode`, the tree format of `Document::to_syntax` in Rust, of `to_syntax()` in Python, and of `toSyntax()` in JavaScript.
 - `report` is the transform report of `normalize_with_report`. Its fields are diagnostic and carry no compatibility promise.
 - Each fragment is `{"text","start_byte","end_byte","kind","role","node_path","slot","mode"}`. The offsets are UTF-8 byte offsets into the spaced serialization (after normalization when `--profile` is supplied); `kind` is `control_sequence`, `character`, `delimiter`, `text`, `raw`, or `error`, `role` is one of `head`, `open`, `close`, `name`, `operator`, `delimiter`, `value`, or `leaf`, `node_path` addresses the emitting AST node in `Document::node_at` format, `slot` is `null` or `{"kind","index"}` matching `Node.slot()` when the fragment belongs to a specific slot on `node_path`, and `mode` is `math` or `text`.
-- The `info` records are the results of `lookup_command`, `lookup_character`, and `lookup_env` in the bindings.
+- The `info` records are the results of `lookup_command`, `lookup_character`, and `lookup_env` in the bindings; the lists for a Unicode character hold the entries of `characters` and `delimiters`.
 
 ```console
 $ texform normalize --profile corpus --json '\frac{a'

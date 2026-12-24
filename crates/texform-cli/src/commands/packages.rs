@@ -25,10 +25,12 @@ pub fn run(args: Args) -> u8 {
             .iter()
             .map(|package| {
                 format!(
-                    "{:width$}  {}, {}",
+                    "{:width$}  {}, {}, {}, {}",
                     package.name,
                     count(package.commands, "command"),
-                    count(package.environments, "environment")
+                    count(package.environments, "environment"),
+                    count(package.characters, "character"),
+                    count(package.delimiters, "delimiter")
                 )
             })
             .collect::<Vec<_>>()

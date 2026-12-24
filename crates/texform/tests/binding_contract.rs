@@ -284,6 +284,12 @@ fn list_packages_reports_known_packages_with_counts() {
 
     let base = packages.iter().find(|info| info.name == "base").unwrap();
     assert!(base.environments > 0, "base should have environments");
+    assert!(base.delimiters > 0, "base should have delimiters");
+
+    // `upgreek` defines nothing but characters.
+    let upgreek = packages.iter().find(|info| info.name == "upgreek").unwrap();
+    assert_eq!((upgreek.commands, upgreek.environments), (0, 0));
+    assert!(upgreek.characters > 0, "upgreek should have characters");
 }
 
 #[test]

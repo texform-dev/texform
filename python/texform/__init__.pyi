@@ -264,11 +264,17 @@ class PackageInfo(TypedDict):
             ``KnowledgeBase`` (such as ``"base"`` or ``"ams"``).
         commands: The number of command records in the package.
         environments: The number of environment records in the package.
+        characters: The number of character records in the package, such as
+            ``\\alpha``.
+        delimiters: The number of delimiter records in the package, both control
+            sequences such as ``\\langle`` and literal characters such as ``(``.
     """
 
     name: str
     commands: int
     environments: int
+    characters: int
+    delimiters: int
 
 
 class RuleInfo(TypedDict):
@@ -2933,10 +2939,10 @@ def list_packages() -> list[PackageInfo]:
 
     Returns:
         A list of ``PackageInfo`` dicts, each ``{"name": str, "commands": int,
-        "environments": int}``.
+        "environments": int, "characters": int, "delimiters": int}``.
 
     Examples:
-        texform.list_packages()  # [{'name': 'ams', 'commands': 35, 'environments': 28}, ...]
+        texform.list_packages()  # [{'name': 'ams', 'commands': 45, 'environments': 28, 'characters': 241, 'delimiters': 8}, ...]
 
     See Also:
         PackageInfo, Parser, TransformEngine

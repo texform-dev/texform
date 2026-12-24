@@ -11,6 +11,10 @@ pub struct PackageInfo {
     pub commands: usize,
     /// Number of environment records in the package.
     pub environments: usize,
+    /// Number of character records in the package, such as `\alpha`.
+    pub characters: usize,
+    /// Number of delimiter records in the package, both control sequences such as `\langle` and literal characters such as `(`.
+    pub delimiters: usize,
 }
 
 /// List all built-in knowledge packages with record counts.
@@ -21,6 +25,8 @@ pub fn list_packages() -> Vec<PackageInfo> {
             name: pkg.name.to_string(),
             commands: pkg.commands.len(),
             environments: pkg.environments.len(),
+            characters: pkg.characters.len(),
+            delimiters: pkg.delimiters.len(),
         })
         .collect()
 }

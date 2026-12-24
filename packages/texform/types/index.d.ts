@@ -2211,6 +2211,10 @@ export interface PackageInfo {
   commands: number;
   /** Number of environment records in the package. */
   environments: number;
+  /** Number of character records in the package, such as `\alpha`. */
+  characters: number;
+  /** Number of delimiter records in the package, both control sequences such as `\langle` and literal characters such as `(`. */
+  delimiters: number;
 }
 
 /**
@@ -2224,7 +2228,8 @@ export interface PackageInfo {
  * ```ts
  * import { listPackages } from 'texform';
  *
- * listPackages(); // [ { name: 'ams', commands: 35, environments: 28 }, ... ]
+ * listPackages();
+ * // [ { name: 'ams', commands: 45, environments: 28, characters: 241, delimiters: 8 }, ... ]
  * ```
  */
 export function listPackages(): PackageInfo[];

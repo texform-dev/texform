@@ -51,7 +51,7 @@ enum Command {
     Parse(parse::Args),
     /// Split the serialization of formulas into typed fragments
     Fragments(fragments::Args),
-    /// Show knowledge-base records for a control sequence or an environment
+    /// Show knowledge-base records for a control sequence, a Unicode character, or an environment
     Info(info::Args),
     /// List the built-in knowledge packages
     Packages(commands::packages::Args),

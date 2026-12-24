@@ -375,6 +375,8 @@ pub struct PackageInfoDto {
     pub name: String,
     pub commands: usize,
     pub environments: usize,
+    pub characters: usize,
+    pub delimiters: usize,
 }
 
 pub fn list_packages_to_dto() -> Vec<PackageInfoDto> {
@@ -384,6 +386,8 @@ pub fn list_packages_to_dto() -> Vec<PackageInfoDto> {
             name: info.name,
             commands: info.commands,
             environments: info.environments,
+            characters: info.characters,
+            delimiters: info.delimiters,
         })
         .collect()
 }

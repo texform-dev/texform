@@ -1,12 +1,12 @@
 //! `texform info`: knowledge-base entry for a command, character, or
-//! environment.
+//! environment, and reverse lookup of a Unicode character.
 
 use serde::Serialize;
-use texform::ContentMode;
 use texform::bindings::{
-    CharacterInfoDto, CommandInfoDto, EnvInfoDto, character_info_to_dto, command_info_to_dto,
-    env_info_to_dto,
+    CharacterInfoDto, CommandInfoDto, DelimiterInfoDto, EnvInfoDto, character_info_to_dto,
+    command_info_to_dto, delimiter_info_to_dto, env_info_to_dto,
 };
+use texform::{ContentMode, KnowledgeBase};
 
 use super::argspec::describe_slots;
 use crate::output::{FAILURE, SUCCESS, eprint_line, json_line, print_line, usage_error};
@@ -14,7 +14,7 @@ use crate::packages;
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// Control sequence such as `\frac` or `\alpha`, or an environment name with `--env`
+    /// Control sequence such as `\frac` or `\alpha`, one non-ASCII character such as `α`, or an environment name with `--env`
     #[arg(value_name = "NAME")]
     name: String,
 
@@ -62,6 +62,36 @@ struct Entries {
     environment: Option<EnvInfoDto>,
 }
 
+/// Every record whose Unicode value is the queried character.
+#[derive(Serialize)]
+struct UnicodeEntries {
+    characters: Vec<CharacterInfoDto>,
+    delimiters: Vec<DelimiterInfoDto>,
+}
+
+impl UnicodeEntries {
+    fn lookup(knowledge_base: &KnowledgeBase, value: &str, mode: ContentMode) -> Self {
+        Self {
+            characters: knowledge_base
+                .characters(mode)
+                .into_iter()
+                .filter(|record| record.unicode_value == value)
+                .map(character_info_to_dto)
+                .collect(),
+            delimiters: knowledge_base
+                .delimiters()
+                .into_iter()
+                .filter(|record| record.unicode_value == value && record.allowed_mode.allows(mode))
+                .map(delimiter_info_to_dto)
+                .collect(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.characters.is_empty() && self.delimiters.is_empty()
+    }
+}
+
 impl Entries {
     fn is_empty(&self) -> bool {
         self.command.is_none() && self.character.is_none() && self.environment.is_none()
@@ -74,6 +104,16 @@ pub fn run(args: Args, packages: &[String]) -> u8 {
         Err(error) => return usage_error(error),
     };
     let mode = ContentMode::from(args.mode);
+    if !args.env && is_unicode_character(&args.name) {
+        let entries = UnicodeEntries::lookup(parser.knowledge_base(), &args.name, mode);
+        let found = !entries.is_empty();
+        return report(&args, found.then_some(&entries), describe_unicode, || {
+            format!(
+                "no character or delimiter with Unicode value `{}`",
+                args.name
+            )
+        });
+    }
     let entries = if args.env {
         Entries {
             command: None,
@@ -97,35 +137,51 @@ pub fn run(args: Args, packages: &[String]) -> u8 {
         }
     } else {
         return usage_error(format_args!(
-            "`{}` is not a control sequence; write it with a backslash, such as `\\frac`, or use `--env` for an environment",
+            "`{}` is not a control sequence or a single non-ASCII character; write a control sequence with a backslash, such as `\\frac`, or use `--env` for an environment",
             args.name
         ));
     };
     let found = !entries.is_empty();
-    let text = if args.json {
-        json_line(&found.then_some(&entries))
-    } else if found {
-        describe(&entries)
-    } else {
+    report(&args, found.then_some(&entries), describe, || {
         let what = if args.env {
             "environment"
         } else {
             "command or character"
         };
-        let mode = match args.mode {
-            Mode::Math => "math",
-            Mode::Text => "text",
-        };
-        eprint_line(format_args!(
-            "error: no {what} `{}` in {mode} mode",
-            args.name
-        ));
-        return FAILURE;
+        format!("no {what} `{}`", args.name)
+    })
+}
+
+/// Unicode values in the knowledge base are literal text. ASCII input is left
+/// to the control-sequence lookup, so a missing backslash stays an error.
+fn is_unicode_character(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| !c.is_ascii()) && chars.next().is_none()
+}
+
+/// Print the records, or report on stderr that nothing was found.
+fn report<T: Serialize>(
+    args: &Args,
+    entries: Option<&T>,
+    describe: impl FnOnce(&T) -> String,
+    missing: impl FnOnce() -> String,
+) -> u8 {
+    let text = match entries {
+        _ if args.json => json_line(&entries),
+        Some(entries) => describe(entries),
+        None => {
+            let mode = match args.mode {
+                Mode::Math => "math",
+                Mode::Text => "text",
+            };
+            eprint_line(format_args!("error: {} in {mode} mode", missing()));
+            return FAILURE;
+        }
     };
     if let Err(error) = print_line(text) {
         return usage_error(format_args!("cannot write stdout: {error}"));
     }
-    if found { SUCCESS } else { FAILURE }
+    if entries.is_some() { SUCCESS } else { FAILURE }
 }
 
 /// One block of aligned fields per record, separated by blank lines.
@@ -144,16 +200,7 @@ fn describe(entries: &Entries) -> String {
         blocks.push(text);
     }
     if let Some(info) = &entries.character {
-        blocks.push(fields(&[
-            ("character", format!("\\{}", info.name)),
-            ("unicode", info.unicode_value.clone()),
-            ("mode", info.allowed_mode.to_owned()),
-            (
-                "variant",
-                info.attributes.mathvariant.clone().unwrap_or_default(),
-            ),
-            ("package", info.package.clone()),
-        ]));
+        blocks.push(describe_character(info));
     }
     if let Some(info) = &entries.environment {
         let mut text = fields(&[
@@ -174,6 +221,48 @@ fn describe(entries: &Entries) -> String {
         );
     }
     blocks.join("\n\n")
+}
+
+/// One block per record: characters first, then delimiters.
+fn describe_unicode(entries: &UnicodeEntries) -> String {
+    entries
+        .characters
+        .iter()
+        .map(describe_character)
+        .chain(entries.delimiters.iter().map(describe_delimiter))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn describe_character(info: &CharacterInfoDto) -> String {
+    fields(&[
+        ("character", format!("\\{}", info.name)),
+        ("unicode", info.unicode_value.clone()),
+        ("mode", info.allowed_mode.to_owned()),
+        (
+            "variant",
+            info.attributes.mathvariant.clone().unwrap_or_default(),
+        ),
+        ("package", info.package.clone()),
+    ])
+}
+
+fn describe_delimiter(info: &DelimiterInfoDto) -> String {
+    let name = if info.is_control_sequence {
+        format!("\\{}", info.name)
+    } else {
+        info.name.clone()
+    };
+    fields(&[
+        ("delimiter", name),
+        ("unicode", info.unicode_value.clone()),
+        ("mode", info.allowed_mode.to_owned()),
+        (
+            "variant",
+            info.attributes.mathvariant.clone().unwrap_or_default(),
+        ),
+        ("package", info.package.clone()),
+    ])
 }
 
 fn argspec(spec: &str) -> String {
