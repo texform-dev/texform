@@ -802,3 +802,31 @@ fn row_separator_script_bases_keep_their_groups() {
         assert!(matches!(outcome.ast.node(*base), Node::Group { .. }));
     }
 }
+
+#[test]
+fn digit_group_comma_keeps_its_braces_in_every_strategy() {
+    for config in [FLATTEN_STRICT, FLATTEN_STRUCTURAL_ONLY] {
+        for (src, expected) in [
+            (r"1{,}010{,}000", "1 { , } 010 { , } 000"),
+            (r"3{,}5^2", "3 { , } 5 ^ { 2 }"),
+            (r"x^{1{,}5}", "x ^ { 1 { , } 5 }"),
+        ] {
+            let outcome = run_flatten_groups_with_config(src, config);
+            assert_eq!(outcome.text, expected);
+            assert!(outcome.report.guard_hits.lone_atom_spacing_char > 0);
+        }
+    }
+
+    for (src, expected) in [
+        (r"a{,}b", "a , b"),
+        (r"1{,}b", "1 , b"),
+        (r"a{,}1", "a , 1"),
+        (r"{,}1", ", 1"),
+        (r"1{,}", "1 ,"),
+        (r"1{.}5", "1 . 5"),
+        (r"1{,,}5", "1 , , 5"),
+    ] {
+        let outcome = run_flatten_groups_with_config(src, FLATTEN_STRUCTURAL_ONLY);
+        assert_eq!(outcome.text, expected);
+    }
+}

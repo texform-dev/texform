@@ -34,9 +34,9 @@ impl FlattenGroupsConfig {
 }
 
 /// Configurable FlattenGroups protection set for one run. Possible arguments
-/// following unknown commands and groups whose removal would let a command
-/// capture a following token as an omitted argument are always protected when
-/// the phase runs.
+/// following unknown commands, groups whose removal would let a command
+/// capture a following token as an omitted argument, and the comma of a number
+/// such as `1{,}000` are always protected when the phase runs.
 ///
 /// This type is an unstable research/internal surface. Field names, layout, and
 /// the run-with-guards entry may change without notice. Doc comments describe
@@ -240,7 +240,8 @@ pub struct FlattenGroupsGuardCounts {
     /// Empty group kept for its spacing / kerning effect.
     pub empty_group: usize,
     /// Singleton group kept because it holds a single math atom-spacing
-    /// character.
+    /// character. Includes the comma of a number such as `1{,}000`, which is
+    /// kept independently of rendered-spacing guards.
     pub lone_atom_spacing_char: usize,
     /// Multi-child group kept because its first child is a math atom-spacing
     /// character.
@@ -599,7 +600,10 @@ fn try_unwrap(
             recorder.flatten_groups(|report| report.guard_hits.empty_group += 1);
             return UnwrapOutcome::RetainedRetryable;
         }
-        if guards.lone_atom_spacing_char && child_count == 1 && first_is_atom {
+        if child_count == 1
+            && first_is_atom
+            && (guards.lone_atom_spacing_char || is_digit_group_separator(ast, node, link))
+        {
             recorder.flatten_groups(|report| report.guard_hits.lone_atom_spacing_char += 1);
             return UnwrapOutcome::RetainedRetryable;
         }
@@ -893,6 +897,29 @@ fn is_atom_spacing_char(ast: &Ast, node: NodeId) -> bool {
             '=' | '<' | '>' | '+' | '-' | ',' | ':' | ';' | '.' | '/' | '*' | '!' | '?' | '|' | '·'
         )
     )
+}
+
+/// Whether this group is the comma of a number such as `1{,}000`: a lone `,`
+/// directly between two digits, the second of which may carry scripts.
+///
+/// The braces turn the comma into part of the number. Without them it is
+/// punctuation, and `1,000` reads as a list of two numbers, so this is not only
+/// a spacing difference and the group is kept in every configuration.
+fn is_digit_group_separator(ast: &Ast, node: NodeId, link: ParentLink) -> bool {
+    let Slot::GroupChild(index) = link.slot else {
+        return false;
+    };
+    let is_digit = |id: NodeId| matches!(ast.node(id), Node::Char(ch) if ch.is_ascii_digit());
+    let siblings = ast.children(link.parent);
+    matches!(ast.children(node), [child] if matches!(ast.node(*child), Node::Char(',')))
+        && index > 0
+        && is_digit(siblings[index - 1])
+        && siblings
+            .get(index + 1)
+            .is_some_and(|&next| match ast.node(next) {
+                Node::Scripted { base, .. } => is_digit(*base),
+                _ => is_digit(next),
+            })
 }
 
 fn is_command_like(ast: &Ast, node: NodeId, include_scripted: bool) -> bool {
