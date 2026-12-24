@@ -4,6 +4,8 @@ TeXForm ships one lockstep version to crates.io, PyPI, and npm from a single sou
 
 The command-line tool ships as the `texform-cli` crate, which installs the `texform` binary with `cargo install texform-cli`. The Python extension links the same crate, so every PyPI wheel also installs a `texform` command; no separate build or registry is involved. It is published to crates.io at the same lockstep version in the same `release-plz` run as the facade and the internal crates. Like them, it gets no tag or GitHub Release of its own, and its commits are folded into the root `CHANGELOG.md`.
 
+`release.yml` also builds native `texform` binaries and attaches them to the shared GitHub Release as `texform-cli-v<version>-<target>.tar.gz`. `cargo binstall texform-cli` downloads them through `package.metadata.binstall` in `crates/texform-cli/Cargo.toml`; keep that metadata and the archive layout of the `build-cli` job in sync. The archives appear after the crate is published, and until then `cargo binstall` builds from source.
+
 Releases are driven by a **release PR** that `release-plz` maintains automatically. Merging that PR is the publish button.
 
 ## Pipeline at a glance
@@ -14,7 +16,7 @@ merge the release PR
                   → push the single tag vX.Y.Z (facade crate only)
                   → create the GitHub Release
        └─ tag triggers release.yml
-                  → build + smoke-test wheels, sdist, and the npm package
+                  → build + smoke-test wheels, sdist, the npm package, and CLI binaries
                   → publish to PyPI and npm
                   → attach build artifacts to the GitHub Release
 ```
@@ -32,7 +34,7 @@ merge the release PR
 1. **Review the version bump.** It should move together across `Cargo.toml`, `CHANGELOG.md`, and `packages/texform/package.json` (the npm version is applied by a workflow step).
 2. **Polish the changelog draft** into user-facing wording.
 3. **Cover binding and wrapper changes.** `release-plz` adds no changelog entries for changes under `crates/texform-python/`, `crates/texform-wasm/`, `python/`, or `packages/texform/`; review those paths since the last release and add any by hand.
-4. **Merge.** This publishes the crates, pushes the `vX.Y.Z` tag, and triggers `release.yml` to build, smoke-test, and publish to PyPI and npm.
+4. **Merge.** This publishes the crates, pushes the `vX.Y.Z` tag, and triggers `release.yml` to build, smoke-test, and publish to PyPI and npm, and to attach the CLI binaries to the GitHub Release.
 
 ## Release a binding- or wrapper-only change
 
@@ -56,6 +58,8 @@ Every publish step is safe to re-run:
 - **crates.io** — `release-plz` skips crates already published at the current version.
 - **PyPI** — `gh-action-pypi-publish` runs with `skip-existing: true`.
 - **npm** — the publish step checks `npm view` first and exits cleanly if the version already exists.
+
+The CLI binaries are not a registry publish: if a `build-cli` job fails, re-run the failed jobs of that `release.yml` run, and the artifacts are attached once it passes.
 
 If a version is already burned in one registry and cannot be reused, do not overwrite it — release the next patch instead. Versions are lockstep, so one patch bump covers all three registries.
 

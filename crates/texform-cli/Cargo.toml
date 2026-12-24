@@ -14,6 +14,12 @@ categories = ["command-line-utilities", "parser-implementations", "text-processi
 name = "texform"
 path = "src/main.rs"
 
+# Archives are built by the build-cli job in .github/workflows/release.yml.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.tar.gz"
+bin-dir = "{ name }-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
 [dependencies]
 ariadne.workspace = true
 clap = { version = "4.6.1", features = ["derive"] }

@@ -147,6 +147,70 @@ jobs:
           name: npm-package
           path: packages/texform/*.tgz
 
+  build-cli:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The static musl binaries run on both glibc and musl distributions.
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            smoke: native
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            smoke: qemu-arm64
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            smoke: native
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            smoke: native
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            smoke: native
+    runs-on: ${{ matrix.os }}
+    env:
+      # rust-lld ships with the toolchain, so no musl C toolchain is needed.
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --release -p texform-cli --target ${{ matrix.target }}
+      - name: Package
+        id: package
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          # The archive layout must match package.metadata.binstall in
+          # crates/texform-cli/Cargo.toml.
+          pkgid=$(cargo pkgid -p texform-cli)
+          name="texform-cli-v${pkgid##*[@#]}-$TARGET"
+          bin=texform
+          if [ "$RUNNER_OS" = Windows ]; then bin=texform.exe; fi
+          mkdir "$name"
+          cp "target/$TARGET/release/$bin" crates/texform-cli/README.md LICENSE "$name/"
+          tar czf "$name.tar.gz" "$name"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+      - name: Smoke test (native)
+        if: matrix.smoke == 'native'
+        shell: bash
+        run: ./${{ steps.package.outputs.name }}/texform --version
+      - name: Smoke test (qemu arm64)
+        if: matrix.smoke == 'qemu-arm64'
+        run: |
+          docker run --rm --privileged tonistiigi/binfmt:latest@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 --install arm64
+          docker run --rm --platform linux/arm64 -v "$PWD/${{ steps.package.outputs.name }}:/cli:ro" python:3.12-bookworm@sha256:218a88a57964084b18fe70190b9d5cc6543b24126c3206c3d3e707db8e0c3c25 \
+            /cli/texform --version
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: cli-${{ matrix.target }}
+          path: ${{ steps.package.outputs.name }}.tar.gz
+
   publish-pypi:
     needs: [build-wheels, build-sdist]
     if: github.ref_type == 'tag' && vars.RELEASE_ENABLED == 'true'
@@ -200,7 +264,7 @@ jobs:
           npm publish "texform-${version}.tgz" --access public
 
   attach-assets:
-    needs: [publish-pypi, publish-npm]
+    needs: [publish-pypi, publish-npm, build-cli]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:

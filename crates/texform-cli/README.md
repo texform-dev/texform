@@ -8,8 +8,11 @@ Command-line interface for [TeXForm](https://texform.dev), installed as the `tex
 
 ```bash
 uv tool install texform    # or: pipx install texform
+cargo binstall texform-cli # prebuilt native binary
 cargo install texform-cli  # native binary, built from source
 ```
+
+[GitHub Releases](https://github.com/texform-dev/texform/releases) carry the prebuilt binaries as `texform-cli-v<version>-<target>.tar.gz` for Linux and macOS on x86-64 and ARM64, and for Windows on x86-64. The Linux binaries are statically linked, so they run on any distribution. [`cargo binstall`](https://github.com/cargo-bins/cargo-binstall) picks the matching archive and falls back to building from source when there is none.
 
 The PyPI package links this crate into its Python extension and exposes the same tool as the `texform` command, with prebuilt wheels for common platforms; `pip install texform` installs it into the current environment, and `uvx texform` runs it without installing. Each invocation then pays for Python startup, about 10 ms; throughput on large inputs is unchanged.
 
