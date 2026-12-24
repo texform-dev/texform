@@ -192,7 +192,7 @@ pub struct CharacterAttributes {
     pub tex_class: Option<String>,
     /// Whether the character can stretch as a delimiter.
     pub stretchy: Option<bool>,
-    /// Whether scripts should move to a more conventional position.
+    /// Whether scripts are set above and below the operator instead of beside it when the style allows (MathJax `movesupsub`).
     pub move_sup_sub: Option<bool>,
     /// Whether the character is a large operator that takes display-style limits.
     pub large_op: Option<bool>,

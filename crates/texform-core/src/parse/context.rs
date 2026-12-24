@@ -60,7 +60,7 @@ pub struct CommandItem {
     pub allowed_mode: AllowedMode,
     /// xparse-style argument specification string
     pub spec: String,
-    /// Metadata tags for transform-stage filtering
+    /// Descriptive metadata; neither the parser nor the transform reads it
     pub tags: Vec<String>,
 }
 
@@ -103,7 +103,7 @@ pub struct EnvironmentItem {
     pub body_mode: ContentMode,
     /// xparse-style argument specification string
     pub spec: String,
-    /// Metadata tags for transform-stage filtering
+    /// Descriptive metadata; neither the parser nor the transform reads it
     pub tags: Vec<String>,
 }
 

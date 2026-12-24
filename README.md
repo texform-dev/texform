@@ -45,7 +45,7 @@ The same input, normalized under different profiles (real engine output):
 | `\dv{f}{x}` | `\dv { f } { x }` | `\frac { \mathrm { d } f } { \mathrm { d } x }` | $\frac { \mathrm { d } f } { \mathrm { d } x }$ |
 | `\ket{\psi}` | `\ket { \psi }` | `\left \vert \psi \right \rangle` | $\left \vert \psi \right \rangle$ |
 
-Every profile modernizes legacy syntax like `\over`. `Authoring` keeps the author's shorthand; `Corpus` expands it into universal forms that render on any vanilla MathJax or KaTeX deployment with no extra packages — including right here on GitHub, where inputs like `\dv` and `\ket` would not render at all.
+Every profile modernizes legacy syntax like `\over`. `Authoring` keeps the author's shorthand; `Corpus` expands convenience macros like `\dv` and `\ket`, which would not render at all here on GitHub, into standard forms that need no extra packages. The expansion does not cover every package command: with `physics` loaded, `\qty`, `\dd`, `\grad`, and `\mqty`, among others, stay as written and still need that package.
 
 `Equiv` adds rules that may discard visually salient notation choices, such as rewriting centered `\cfrac` forms to `\frac`. Use its output for comparison, deduplication, or fingerprints, not as a training label for the original image. See [Transforms](https://texform.dev/docs/transforms) for what each profile changes and the [rule reference](https://texform.dev/rules) for every rewrite rule.
 
