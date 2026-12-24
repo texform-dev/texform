@@ -904,3 +904,32 @@ fn engine_report_accumulates_pre_and_post_without_double_counting() {
     // already-canonical fragments from the first pass.
     assert_eq!(report.finalize_ast.text_normalizations, 2);
 }
+
+#[test]
+fn column_specs_drop_spaces_outside_braces() {
+    let parse_ctx = ParseContext::from_packages(&["base", "ams"]);
+    for (spec, expected, count) in [
+        ("c c", "cc", 1),
+        ("| c | r |", "|c|r|", 1),
+        ("c @{ } c", "c@{ }c", 1),
+        ("> {x y} l p {1 cm}", ">{x y}lp{1 cm}", 1),
+        ("* {2} {c c}", "*{2}{c c}", 1),
+        (r">{\} x} c", r">{\} x}c", 1),
+        ("c@{ }c", "c@{ }c", 0),
+        // A space after an unbraced control sequence may be significant.
+        (r"c @\c c", r"c @\c c", 0),
+    ] {
+        let src = format!(r"\begin{{array}}{{{spec}}}a\end{{array}}");
+        let mut ast = parse_to_ast(&parse_ctx, &src);
+        let report = run_finalize(&mut ast, true);
+        let body = r" a \end {array}";
+        assert_eq!(
+            serialize(&ast),
+            format!(r"\begin {{array}} {{{expected}}}{body}")
+        );
+        assert_eq!(report.text_normalizations, count, "{spec}");
+
+        let report = run_finalize(&mut ast, true);
+        assert_eq!(report, FinalizeAstReport::default(), "{spec}");
+    }
+}

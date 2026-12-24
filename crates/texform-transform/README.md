@@ -69,7 +69,7 @@ The engine repeats the deterministic order **LowerAttributes → Rewrite → Low
 
 - **LowerAttributes** canonicalizes declarative-scope commands and registered prefix wrappers. Prefix-backed values become wrappers; declarative-only effects retain their local scope.
 - **Rewrite** applies the precompiled rule plan to its own fixed point, bounded by `rewrite.max_iterations`. The second LowerAttributes position handles generated attribute markers when Rewrite changes the AST.
-- **FinalizeAst** merges adjacent Prime nodes and normalizes text sequences.
+- **FinalizeAst** merges adjacent Prime nodes, normalizes text sequences, and removes ignored spaces from column specifications.
 - **FlattenGroups** removes redundant groups under the configured guards. Promoted slot contents are reconsidered in their new slot, so nested groups stabilize in one invocation.
 
 Any phase mutation makes all other phases eligible again, including earlier ones. For example, flattening can expose adjacent attributes or a rewrite match; finalizing can create another singleton group to flatten. The engine allows at most eight rounds, then returns `TransformError::NotConverged` rather than silently returning an unstable tree. This is an internal budget, not a runtime option.
@@ -216,7 +216,7 @@ Guard hit counters use the names below. They still count the first matching situ
 
 ## Reports
 
-[TransformReport](src/report.rs) contains one report per phase. Every phase accumulates its invocations across all rounds in the same report; already-canonical nodes are not recounted by FinalizeAst. LowerAttributes sums all of its invocations, including consumed forms that are emitted again, so a non-zero counter does not by itself mean the serialized output changed. Rewrite sums iterations across invocations, including each final unchanged convergence check, and per-rule applied or skipped outcomes. FinalizeAst records `prime_run_merges` and `text_normalizations`. FlattenGroups records actions and `guard_hits`; when command adjacency is established through a scripted base, both `command_contact` and `command_contact_via_scripted_base` increment. A disabled phase stays present as zeros or empty containers.
+[TransformReport](src/report.rs) contains one report per phase. Every phase accumulates its invocations across all rounds in the same report; already-canonical nodes are not recounted by FinalizeAst. LowerAttributes sums all of its invocations, including consumed forms that are emitted again, so a non-zero counter does not by itself mean the serialized output changed. Rewrite sums iterations across invocations, including each final unchanged convergence check, and per-rule applied or skipped outcomes. FinalizeAst records `prime_run_merges` and `text_normalizations`, which includes normalized column specifications. FlattenGroups records actions and `guard_hits`; when command adjacency is established through a scripted base, both `command_contact` and `command_contact_via_scripted_base` increment. A disabled phase stays present as zeros or empty containers.
 
 `run` and `run_with` do not allocate that report. Report-only scans, including redundancy counters and trailing empty-segment diffs, run only for `run_with_report` and the research guard overlay. The scheduler records Applied and Skipped results; rule contexts do not.
 
@@ -246,7 +246,7 @@ See [`src/rewrite/rules/README.md`](src/rewrite/rules/README.md) for the authori
 
 ### FinalizeAst
 
-An idempotent pass (`src/finalize_ast/`) for profile-neutral AST representation canonicalization. Rewrite owns surface-to-semantic rewrites (for example `Command("prime") → Prime { count: 1 }`); FinalizeAst owns canonical AST shape: merging adjacent `Prime` nodes, merging adjacent text-mode `Text` siblings, collapsing ordinary lexer whitespace runs to one U+0020 without trimming edge spaces, and cleaning empty text (sequence children are deleted; empty `TextContent` slots become an empty implicit text group). The engine reruns `finalize_ast::run` whenever another phase changes the AST after its last invocation. The phase is enabled by default in every profile and gated by `TransformConfig.finalize_ast.enabled`.
+An idempotent pass (`src/finalize_ast/`) for profile-neutral AST representation canonicalization. Rewrite owns surface-to-semantic rewrites (for example `Command("prime") → Prime { count: 1 }`); FinalizeAst owns canonical AST shape: merging adjacent `Prime` nodes, merging adjacent text-mode `Text` siblings, collapsing ordinary lexer whitespace runs to one U+0020 without trimming edge spaces, and cleaning empty text (sequence children are deleted; empty `TextContent` slots become an empty implicit text group). It also removes spaces outside braces in column specifications, which LaTeX and MathJax ignore, so `{c | c}` becomes `{c|c}`; braced content such as `@{ }` and `p{1 cm}` is kept, and a specification with a backslash outside braces is left unchanged. The engine reruns `finalize_ast::run` whenever another phase changes the AST after its last invocation. The phase is enabled by default in every profile and gated by `TransformConfig.finalize_ast.enabled`.
 
 ### FlattenGroups
 

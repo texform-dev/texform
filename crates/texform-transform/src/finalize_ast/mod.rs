@@ -3,12 +3,17 @@
 //! Rewrite turns surface forms into semantic AST nodes. FinalizeAst then
 //! converges semantically equivalent AST shapes into a canonical representation:
 //! adjacent `Prime` merges, text-sequence merges, ordinary whitespace collapse,
-//! and empty-text cleanup. Steps here do not depend on rewrite metadata,
-//! packages, or profile rule sets.
+//! empty-text cleanup, and removal of ignored spaces in column specifications.
+//! Steps here do not depend on rewrite metadata, packages, or profile rule sets.
+
+use std::ops::ControlFlow;
 
 use texform_core::lexer::is_whitespace_char;
 
-use crate::ast::{ArgumentValue, Ast, ContentMode, GroupKind, Node, NodeId, ParentLink, Slot};
+use crate::ast::{
+    ArgumentSlot, ArgumentValue, Ast, CandidateKind, ContentMode, GroupKind, Node, NodeId,
+    ParentLink, Slot,
+};
 use crate::report::ReportRecorder;
 
 /// Per-run switch for the FinalizeAst phase.
@@ -33,7 +38,8 @@ impl FinalizeAstConfig {
 pub struct FinalizeAstReport {
     /// Each contiguous run of adjacent `Prime` nodes merged into one node.
     pub prime_run_merges: usize,
-    /// Each text sequence or text-argument slot whose content changed.
+    /// Each text sequence, text-argument slot, or column specification whose
+    /// content changed.
     pub text_normalizations: usize,
 }
 
@@ -49,30 +55,98 @@ pub(crate) fn run_with_scratch(
     recorder: &mut ReportRecorder,
     edges_buf: &mut Vec<(NodeId, Slot)>,
 ) -> bool {
-    if !config.enabled || !ast.may_have_text_or_prime() {
+    if !config.enabled {
         return false;
     }
+    let mut changed = normalize_column_specs(ast, recorder);
 
-    // FinalizeAst only merges adjacent `Prime` nodes in math sequences and
-    // normalizes `Text` nodes. Skip the mutable walk when neither can fire.
-    if !needs_finalize(ast) {
+    // The walk only merges adjacent `Prime` nodes in math sequences and
+    // normalizes `Text` nodes. Skip it when neither can fire.
+    if ast.may_have_text_or_prime() && needs_finalize(ast) {
+        edges_buf.clear();
+        changed |= visit(ast, ast.root(), recorder, edges_buf);
+    }
+    if !changed {
         return false;
     }
-
-    edges_buf.clear();
-    let changed = visit(ast, ast.root(), recorder, edges_buf);
     // Debug-only structural contract check. `assert_invariants` is an
     // O(n * branching) full-tree sweep, so running it on every transform made
     // long, wide formulas quadratic in release. The rewrite scheduler gates its
     // own per-rule check the same way.
     #[cfg(debug_assertions)]
     ast.assert_invariants();
+    true
+}
+
+/// Remove the spaces that LaTeX and MathJax ignore in column specifications,
+/// so that `{c | c}` and `{c|c}` converge.
+fn normalize_column_specs(ast: &mut Ast, recorder: &mut ReportRecorder) -> bool {
+    if !ast.may_have_command_like() {
+        return false;
+    }
+    let mut pending = Vec::new();
+    let _ = ast.try_for_each_candidate(CandidateKind::Named, |id, node| {
+        for (index, slot) in node.arg_slots().iter().enumerate() {
+            if let Some(argument) = slot
+                && let ArgumentValue::Column(spec) = &argument.value
+                && let Some(normalized) = strip_column_spaces(spec.as_str())
+            {
+                pending.push((id, index, normalized));
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+
+    let changed = !pending.is_empty();
+    for (id, index, normalized) in pending {
+        let mut node = ast.node(id).clone();
+        let slots: &mut [ArgumentSlot] = match &mut node {
+            Node::Command { args, .. } | Node::Declarative { args, .. } => args,
+            Node::Infix { args, .. } => args,
+            Node::Environment { args, .. } => args,
+            _ => unreachable!("only named nodes have argument slots"),
+        };
+        slots[index].as_mut().expect("column slot is present").value =
+            ArgumentValue::Column(normalized.into());
+        ast.replace_node(id, node);
+        recorder.record_text_normalization();
+    }
     changed
+}
+
+/// Drop the whitespace outside braces, or return `None` when nothing changes.
+///
+/// Braced content such as `@{ }` or `p{1 cm}` is kept verbatim. A backslash
+/// outside braces is an unbraced argument (`@\,`), where a following space can
+/// end a control word, so such a specification is left alone.
+fn strip_column_spaces(spec: &str) -> Option<String> {
+    if !spec.contains(is_whitespace_char) {
+        return None;
+    }
+    let mut out = String::with_capacity(spec.len());
+    let mut depth = 0usize;
+    let mut chars = spec.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' if depth == 0 => return None,
+            '\\' => {
+                out.push(ch);
+                out.extend(chars.next());
+                continue;
+            }
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && is_whitespace_char(ch) => continue,
+            _ => {}
+        }
+        out.push(ch);
+    }
+    (out.len() != spec.len()).then_some(out)
 }
 
 fn needs_finalize(ast: &Ast) -> bool {
     ast.try_for_each_reachable_node(|_, node| match node {
-        Node::Text(_) => std::ops::ControlFlow::Break(()),
+        Node::Text(_) => ControlFlow::Break(()),
         Node::Root {
             mode: ContentMode::Math,
             children,
@@ -81,10 +155,8 @@ fn needs_finalize(ast: &Ast) -> bool {
             mode: ContentMode::Math,
             children,
             ..
-        } if children.len() >= 2 && has_adjacent_primes(ast, children) => {
-            std::ops::ControlFlow::Break(())
-        }
-        _ => std::ops::ControlFlow::Continue(()),
+        } if children.len() >= 2 && has_adjacent_primes(ast, children) => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
     })
     .is_break()
 }
