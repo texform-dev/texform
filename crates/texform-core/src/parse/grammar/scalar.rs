@@ -4,7 +4,7 @@
 use texform_interface::syntax_node::{ContentMode, Delimiter};
 
 use super::column::validate_column_template;
-use crate::dimension::is_valid_dimension_unit;
+use crate::dimension::{is_length_control_word, is_valid_dimension_unit};
 use crate::knowledge::{ArgSpec, Catalog, DelimiterToken, ValueKind};
 use crate::lexer::Token;
 use crate::parse::config::ParseConfig;
@@ -173,6 +173,24 @@ pub(super) fn parse_integer_slice(
     Ok(value)
 }
 
+/// Move consecutive character tokens matching `accept` from `cursor` to `out`
+/// and return how many there were.
+fn push_chars_while(
+    cursor: &mut Cursor<'_, '_>,
+    out: &mut String,
+    accept: fn(&char) -> bool,
+) -> usize {
+    let mut count = 0;
+    while let Some(Token::Char(c)) = cursor.peek()
+        && accept(&c)
+    {
+        cursor.bump();
+        out.push(c);
+        count += 1;
+    }
+    count
+}
+
 /// Parse a unitless decimal (`[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)`) directly
 /// from `cursor`.
 ///
@@ -187,23 +205,11 @@ pub(super) fn parse_real_cursor(cursor: &mut Cursor<'_, '_>) -> Result<String, S
         out.push(sign);
     }
 
-    fn push_digits(cursor: &mut Cursor<'_, '_>, out: &mut String) -> usize {
-        let mut count = 0;
-        while let Some(Token::Char(c)) = cursor.peek()
-            && c.is_ascii_digit()
-        {
-            cursor.bump();
-            out.push(c);
-            count += 1;
-        }
-        count
-    }
-
-    let mut digits = push_digits(cursor, &mut out);
+    let mut digits = push_chars_while(cursor, &mut out, char::is_ascii_digit);
     if cursor.peek() == Some(Token::Char('.')) {
         cursor.bump();
         out.push('.');
-        digits += push_digits(cursor, &mut out);
+        digits += push_chars_while(cursor, &mut out, char::is_ascii_digit);
     }
 
     if digits == 0 {
@@ -239,54 +245,46 @@ pub(super) fn parse_real_slice(
     Ok(value)
 }
 
-/// Parse a LaTeX dimension (`[+-]?[0-9]*([.,][0-9]*)?\s*[a-zA-Z]+`) directly
-/// from `cursor`.
+/// Parse a LaTeX dimension directly from `cursor`: a decimal with a unit
+/// (`1.5em`, `2 true cm`), or a length control word with an optional sign and
+/// factor (`-\parindent`, `0.9\textwidth`).
 ///
-/// Normalizes decimal commas to dots (`1,5 em` -> `1.5em`) and validates the
-/// unit against [`is_valid_dimension_unit`]. Restores `cursor` on error.
+/// The control word is not looked up in the knowledge base; see
+/// [`is_length_control_word`]. The returned text has decimal commas normalized
+/// to dots and inner spaces removed (`1,5 em` -> `1.5em`, `2 true cm` ->
+/// `2truecm`). Restores `cursor` on error.
 pub(super) fn parse_dimension_cursor(cursor: &mut Cursor<'_, '_>) -> Result<String, ScalarError> {
     let start_pos = cursor.pos();
+    let mut value = String::new();
 
-    let sign = match cursor.peek() {
-        Some(Token::Char(c @ ('+' | '-'))) => {
-            cursor.bump();
-            Some(c)
-        }
-        _ => None,
-    };
-
-    let int_start = cursor.pos();
-    while let Some(Token::Char(c)) = cursor.peek()
-        && c.is_ascii_digit()
-    {
+    if let Some(Token::Char(sign @ ('+' | '-'))) = cursor.peek() {
         cursor.bump();
+        value.push(sign);
     }
-    let int_end = cursor.pos();
 
-    let frac_range = if matches!(cursor.peek(), Some(Token::Char('.' | ','))) {
+    let factor_start = cursor.pos();
+    let mut digits = push_chars_while(cursor, &mut value, char::is_ascii_digit);
+    if matches!(cursor.peek(), Some(Token::Char('.' | ','))) {
         cursor.bump();
-        let frac_start = cursor.pos();
-        while let Some(Token::Char(c)) = cursor.peek()
-            && c.is_ascii_digit()
-        {
-            cursor.bump();
-        }
-        Some(frac_start..cursor.pos())
-    } else {
-        None
-    };
+        value.push('.');
+        digits += push_chars_while(cursor, &mut value, char::is_ascii_digit);
+    }
+    let has_factor = cursor.pos() > factor_start;
 
     cursor.skip_ws();
 
-    let unit_start = cursor.pos();
-    while let Some(Token::Char(c)) = cursor.peek()
-        && c.is_ascii_alphabetic()
+    if let Some(Token::ControlSeq(name)) = cursor.peek()
+        && (digits > 0 || !has_factor)
+        && is_length_control_word(name)
     {
         cursor.bump();
+        value.push('\\');
+        value.push_str(name);
+        return Ok(value);
     }
-    let unit_end = cursor.pos();
 
-    if unit_start == unit_end {
+    let unit_start = value.len();
+    if push_chars_while(cursor, &mut value, char::is_ascii_alphabetic) == 0 {
         let span = cursor.peek_span();
         cursor.set_pos(start_pos);
         return Err(ScalarError {
@@ -294,55 +292,24 @@ pub(super) fn parse_dimension_cursor(cursor: &mut Cursor<'_, '_>) -> Result<Stri
             span,
         });
     }
-
-    let matched_span = cursor.span_of_range(start_pos..unit_end);
-    let has_int = int_end > int_start;
-    let has_frac = frac_range.as_ref().is_some_and(|r| !r.is_empty());
-    if !has_int && !has_frac {
-        cursor.set_pos(start_pos);
-        return Err(ScalarError {
-            message: "invalid dimension",
-            span: matched_span,
-        });
-    }
-
-    let slice = cursor.tokens_slice();
-    let mut unit = String::with_capacity(unit_end - unit_start);
-    for tok in &slice[unit_start..unit_end] {
-        if let Token::Char(c) = *tok {
-            unit.push(c);
+    if &value[unit_start..] == "true" {
+        let after_true = cursor.pos();
+        cursor.skip_ws();
+        if push_chars_while(cursor, &mut value, char::is_ascii_alphabetic) == 0 {
+            cursor.set_pos(after_true);
         }
     }
-    if !is_valid_dimension_unit(&unit) {
-        cursor.set_pos(start_pos);
-        return Err(ScalarError {
-            message: "unsupported dimension unit",
-            span: matched_span,
-        });
-    }
 
-    let frac_len = frac_range.as_ref().map_or(0, |r| r.len() + 1);
-    let mut value = String::with_capacity(
-        usize::from(sign.is_some()) + (int_end - int_start) + frac_len + unit.len(),
-    );
-    if let Some(s) = sign {
-        value.push(s);
-    }
-    for tok in &slice[int_start..int_end] {
-        if let Token::Char(c) = *tok {
-            value.push(c);
-        }
-    }
-    if let Some(frac) = frac_range {
-        value.push('.');
-        for tok in &slice[frac] {
-            if let Token::Char(c) = *tok {
-                value.push(c);
-            }
-        }
-    }
-    value.push_str(&unit);
-    Ok(value)
+    let message = if digits == 0 {
+        "invalid dimension"
+    } else if !is_valid_dimension_unit(&value[unit_start..]) {
+        "unsupported dimension unit"
+    } else {
+        return Ok(value);
+    };
+    let span = cursor.span_of_range(start_pos..cursor.pos());
+    cursor.set_pos(start_pos);
+    Err(ScalarError { message, span })
 }
 
 /// Parse a whole token slice as a dimension (ignoring surrounding whitespace).

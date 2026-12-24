@@ -59,12 +59,14 @@ fn parse_column_arg_invalid_template_errors() {
 
 #[test]
 fn parse_column_arg_uses_shared_dimension_unit_set() {
-    let output = parse_inline_column_command(r"\colspec{p{1mu}}");
-    assert!(
-        output.diagnostics.is_empty(),
-        "unexpected diagnostics: {:?}",
-        output.diagnostics
-    );
+    for src in [r"\colspec{p{1mu}}", r"\colspec{p{1truecm}}"] {
+        let output = parse_inline_column_command(src);
+        assert!(
+            output.diagnostics.is_empty(),
+            "unexpected diagnostics for {src}: {:?}",
+            output.diagnostics
+        );
+    }
 
     let invalid = parse_inline_column_command(r"\colspec{p{1zz}}");
     assert!(

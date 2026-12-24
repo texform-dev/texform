@@ -64,7 +64,7 @@ pub enum ArgSpecKindInfo {
     /// A single control sequence (such as `\abs`), including its backslash.
     #[serde(rename = "controlsequence")]
     ControlSequence,
-    /// A TeX dimension (such as `2pt`).
+    /// A TeX dimension (such as `2pt` or `0.9\textwidth`).
     Dimension,
     /// An integer literal.
     Integer,

@@ -292,6 +292,55 @@ fn dimension_argument_accepts_shared_unit_set_and_rejects_unknown_units() {
 }
 
 #[test]
+fn dimension_argument_accepts_length_control_words_and_true_units() {
+    let items = [command_item(
+        "hspace",
+        CommandKind::Prefix,
+        AllowedMode::Both,
+        "m:L",
+    )];
+
+    for (src, expected) in [
+        (r"\hspace{0.9\textwidth}", r"0.9\textwidth"),
+        (r"\hspace{ \linewidth }", r"\linewidth"),
+        (r"\hspace{- \parindent}", r"-\parindent"),
+        (r"\hspace{0,5 \unknownlength}", r"0.5\unknownlength"),
+        (r"\hspace{2truecm}", "2truecm"),
+        (r"\hspace{2 true cm}", "2truecm"),
+        // The unbraced form ends right after the control word.
+        (r"\hspace-\parindent x", r"-\parindent"),
+    ] {
+        let output = parse_single_with_items(&items, src, true);
+        assert!(
+            output.diagnostics.is_empty(),
+            "unexpected diagnostics for {src}: {:?}",
+            output.diagnostics
+        );
+        let (_name, args) = first_command(&output);
+        assert_eq!(
+            expect_arg(&args[0]).value,
+            ArgumentValue::Dimension(expected.to_string()),
+            "for {src}"
+        );
+    }
+
+    for src in [
+        r"\hspace{\foo bar}",
+        r"\hspace{\foo\bar}",
+        r"\hspace{.\textwidth}",
+        r"\hspace{\,}",
+        r"\hspace{2trueem}",
+        r"\hspace{2true}",
+        // These primitives need more tokens to form a length.
+        r"\hspace\wd0",
+        r"\hspace\dimexpr 1pt\relax",
+    ] {
+        let output = parse_single_with_items(&items, src, true);
+        assert!(!output.diagnostics.is_empty(), "{src} should fail");
+    }
+}
+
+#[test]
 fn keyval_argument_accepts_nested_and_escaped_shapes() {
     let items = [command_item(
         "includegraphics",

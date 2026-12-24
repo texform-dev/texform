@@ -690,7 +690,8 @@ class ControlSequenceArg(TypedDict):
 
 
 class DimensionArg(TypedDict):
-    """A command argument that is a TeX dimension, such as ``2pt``.
+    """A command argument that is a TeX dimension, such as ``2pt`` or
+    ``0.9\\textwidth``.
 
     Attributes:
         form: ArgForm

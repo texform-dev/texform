@@ -278,7 +278,17 @@ fn scalar_values_must_read_back_through_the_argument_parser() {
             V::Dimension("1xyz".into()),
             false,
         ),
+        (
+            mandatory(ValueKind::Dimension),
+            V::Dimension(r"0.9\textwidth".into()),
+            true,
+        ),
         // The parser would normalize or drop part of these values.
+        (
+            mandatory(ValueKind::Dimension),
+            V::Dimension("2 true cm".into()),
+            false,
+        ),
         (
             mandatory(ValueKind::Dimension),
             V::Dimension("1,5pt".into()),

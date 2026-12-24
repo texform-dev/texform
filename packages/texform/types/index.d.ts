@@ -295,7 +295,7 @@ export interface Argument {
 /**
  * The parsed value carried by an {@link Argument} in snapshot form: math or
  * text content, a delimiter, a literal string without control sequences, a single
- * control sequence, a dimension, an integer, a unitless real number, a
+ * control sequence, a dimension such as `2pt` or `0.9\textwidth`, an integer, a unitless real number, a
  * key=value list, a column spec, or a boolean flag.
  *
  * @see {@link ArgRef}

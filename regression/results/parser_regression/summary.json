@@ -9,14 +9,14 @@
       "length_filtered_count": 1,
       "length_filtered_rate_pct": 0.00,
       "strict": {
-        "ok": 601976,
-        "failed": 4825,
-        "failure_rate_pct": 0.80
+        "ok": 602047,
+        "failed": 4754,
+        "failure_rate_pct": 0.78
       },
       "nonstrict": {
-        "ok": 606464,
-        "failed": 337,
-        "failure_rate_pct": 0.06
+        "ok": 606535,
+        "failed": 266,
+        "failure_rate_pct": 0.04
       }
     },
     {
@@ -66,14 +66,14 @@
     "length_filtered_count": 4,
     "length_filtered_rate_pct": 0.00,
     "strict": {
-      "ok": 1115998,
-      "failed": 17040,
+      "ok": 1116069,
+      "failed": 16969,
       "failure_rate_pct": 1.50
     },
     "nonstrict": {
-      "ok": 1132235,
-      "failed": 803,
-      "failure_rate_pct": 0.07
+      "ok": 1132306,
+      "failed": 732,
+      "failure_rate_pct": 0.06
     }
   }
 }
