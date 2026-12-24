@@ -29,6 +29,7 @@ use crate::ast::{
 };
 use crate::knowledge::{ArgForm, Catalog, DelimiterToken};
 use crate::parse::{is_backtracking_optional_scalar, optional_scalar_reads, row_break_rejects};
+use texform_core::lexer::is_whitespace_char;
 use texform_knowledge::specs::ParsedArgSpec;
 
 /// Whether the nearest node of `before`, walked backwards from a boundary, is
@@ -161,7 +162,7 @@ pub(crate) fn swallows_leading_space<'a>(
             .next()
             .is_some_and(|&node| ends_with_control_word(ast, node))
         && after.next().is_some_and(
-            |&node| matches!(ast.node(node), Node::Text(text) if text.starts_with(char::is_whitespace)),
+            |&node| matches!(ast.node(node), Node::Text(text) if text.starts_with(is_whitespace_char)),
         )
 }
 
@@ -505,7 +506,7 @@ fn trailing_slots_capture<'a>(
     // Scan past `next` only when a backtracking optional scalar slot needs it.
     let mut bracket: Option<BracketContent> = None;
     if let Node::Text(text) = ast.node(next) {
-        after_space |= text.starts_with(char::is_whitespace);
+        after_space |= text.starts_with(is_whitespace_char);
     }
     after_space |=
         serialized_space && (starts_with_char(ast, next, '[') || starts_with_char(ast, next, '*'));
@@ -669,7 +670,10 @@ fn bracket_content(ast: &Ast, first: NodeId, rest: impl Iterator<Item = NodeId>)
     match ast.node(first) {
         Node::Char('[') => {}
         Node::Text(piece) => {
-            let Some(after_open) = piece.trim_start().strip_prefix('[') else {
+            let Some(after_open) = piece
+                .trim_start_matches(is_whitespace_char)
+                .strip_prefix('[')
+            else {
                 return BracketContent::Unknown;
             };
             if push_until_close(&mut text, after_open) {
@@ -744,7 +748,7 @@ fn sequence_has_hazard_candidate<'r>(
                 if mode == ContentMode::Text
                     && matches!(
                         ast.node(children[i + 1]),
-                        Node::Text(text) if text.starts_with(char::is_whitespace)
+                        Node::Text(text) if text.starts_with(is_whitespace_char)
                     )
                 {
                     return true;
@@ -753,7 +757,7 @@ fn sequence_has_hazard_candidate<'r>(
             Node::Command { known: false, .. } if mode == ContentMode::Text => {
                 if matches!(
                     ast.node(children[i + 1]),
-                    Node::Text(text) if text.starts_with(char::is_whitespace)
+                    Node::Text(text) if text.starts_with(is_whitespace_char)
                 ) {
                     return true;
                 }
@@ -801,7 +805,7 @@ fn sequence_mode_of(ast: &Ast, node: NodeId) -> Option<ContentMode> {
 }
 
 fn is_whitespace_text(ast: &Ast, node: NodeId) -> bool {
-    matches!(ast.node(node), Node::Text(text) if text.trim().is_empty())
+    matches!(ast.node(node), Node::Text(text) if text.chars().all(is_whitespace_char))
 }
 
 /// Whether `node` begins with a token that opens an argument of `form`.
@@ -844,7 +848,7 @@ fn starts_with_brace_group(ast: &Ast, node: NodeId) -> bool {
 fn starts_with_char(ast: &Ast, node: NodeId, c: char) -> bool {
     match ast.node(first_token(ast, node)) {
         Node::Char(value) => *value == c,
-        Node::Text(text) => text.trim_start().starts_with(c),
+        Node::Text(text) => text.trim_start_matches(is_whitespace_char).starts_with(c),
         _ => false,
     }
 }
@@ -1565,6 +1569,23 @@ mod tests {
                 context.run_with(&mut ast, parse_ctx, &config).unwrap();
                 assert_eq!(serialize(&ast), before, "{source}");
             }
+        }
+    }
+
+    /// TeX and the lexer do not skip an ideographic space after a control word,
+    /// so it needs no separator.
+    #[test]
+    fn ideographic_space_after_a_control_word_needs_no_separator() {
+        let parse_ctx = ParseContext::from_packages(DEFAULT);
+        let corpus = engine(&parse_ctx, Profile::Corpus);
+        for (source, expected) in [
+            ("\\text{\\ldots{}\u{3000}b}", "\\text {\\ldots\u{3000}b}"),
+            ("\\text{\\small\u{3000}a}", "\\text {\\small\u{3000}a}"),
+        ] {
+            let mut ast = parse(&parse_ctx, source);
+            corpus.run(&mut ast, &parse_ctx).unwrap();
+            assert_eq!(serialize(&ast), expected, "{source}");
+            assert_round_trip(&parse_ctx, &corpus, &ast);
         }
     }
 

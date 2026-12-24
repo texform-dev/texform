@@ -1,5 +1,7 @@
 //! Inheritance rules, boundary hazards, and AST / whitespace helpers.
 
+use texform_core::lexer::is_whitespace_char;
+
 use super::Pass;
 use super::model::{Attr, AttrValue, AttributeState};
 use super::table::{
@@ -13,7 +15,7 @@ use crate::helpers::is_unknown_command;
 
 #[inline]
 pub(super) fn text_has_boundary_whitespace(text: &str) -> bool {
-    let trimmed = text.trim();
+    let trimmed = text.trim_matches(is_whitespace_char);
     !trimmed.is_empty() && trimmed.len() != text.len()
 }
 
@@ -307,7 +309,7 @@ pub(super) fn attribute_needs_local_declarative(
 }
 
 pub(super) fn is_plain_whitespace_node(ast: &Ast, node: NodeId) -> bool {
-    matches!(ast.node(node), Node::Text(text) if text.chars().all(char::is_whitespace))
+    matches!(ast.node(node), Node::Text(text) if text.chars().all(is_whitespace_char))
 }
 
 pub(super) fn push_split_text_boundary_whitespace(
@@ -320,8 +322,8 @@ pub(super) fn push_split_text_boundary_whitespace(
         out.push(node);
         return;
     };
-    let leading_len = text.len() - text.trim_start_matches(char::is_whitespace).len();
-    let trailing_start = text.trim_end_matches(char::is_whitespace).len();
+    let leading_len = text.len() - text.trim_start_matches(is_whitespace_char).len();
+    let trailing_start = text.trim_end_matches(is_whitespace_char).len();
     let has_middle = leading_len < trailing_start;
     let has_leading = leading_len > 0;
     let has_trailing = trailing_start < text.len();

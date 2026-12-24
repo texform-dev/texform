@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Deserializer};
 
+use texform_core::lexer::is_whitespace_char;
+
 use crate::argument_capture::{AfterEnd, environment_captures, sequence_boundary_hazard};
 use crate::ast::{ArgumentValue, Ast, ContentMode, GroupKind, Node, NodeId, ParentLink, Slot};
 use crate::helpers::is_unknown_command;
@@ -684,7 +686,7 @@ fn is_possible_unknown_argument(ast: &Ast, link: ParentLink) -> bool {
                 kind: GroupKind::Explicit | GroupKind::Implicit,
                 ..
             } => continue,
-            Node::Text(text) if text.trim().is_empty() => continue,
+            Node::Text(text) if text.chars().all(is_whitespace_char) => continue,
             _ => return is_unknown_command(ast, sibling),
         }
     }
