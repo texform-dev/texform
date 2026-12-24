@@ -1,0 +1,6 @@
+/target
+/corpus
+/artifacts
+/coverage
+# Resolved locally: the path dependencies change version with every release.
+/Cargo.lock

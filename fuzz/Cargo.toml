@@ -1,0 +1,32 @@
+[package]
+name = "texform-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# A workspace of its own keeps this nightly-only crate out of the main
+# workspace's builds, lints, and releases.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+texform-core = { path = "../crates/texform-core" }
+texform-transform = { path = "../crates/texform-transform" }
+
+[[bin]]
+name = "parse"
+path = "fuzz_targets/parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "round_trip"
+path = "fuzz_targets/round_trip.rs"
+test = false
+doc = false
+bench = false

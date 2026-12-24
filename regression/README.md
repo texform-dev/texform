@@ -81,6 +81,8 @@ Inspect that run's `commits/<hash>[-dirty]/violations.jsonl` and `errors.jsonl`;
 
 `--round-trip` adds the transformed-tree round-trip check (see [Structural Round Trips](../TESTING.md#structural-round-trips)). It runs the round-trip checks on every configured dataset and on a generated `adversarial-boundary` dataset, under three fixed package sets (`default`, `physics`, and `mixed`, the defaults plus `physics`), four profiles, and two output styles. The adversarial inputs are derived from the knowledge base and the rewrite plans and use the formula as their ID. Inputs whose parse is incomplete are skipped. Every check must pass: any failure, including a transform failure, fails the run like an unlisted eliminated-form violation. The full run takes about five minutes on a 32-core machine.
 
+CI runs the check on `lf80m-benchmarks` and the full adversarial set, together with the eliminated-form contract. It does not cover `unimer` or `wikipedia`, so it does not replace the full run before merging transform changes.
+
 A development probe:
 
 ```bash

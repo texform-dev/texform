@@ -68,11 +68,28 @@ Inputs whose parse is incomplete are skipped. Two parts use these checks:
 - **Fast round-trip tests** (`cargo test -p texform-transform --test reparse_roundtrip`) run generated and handwritten inputs, boundary examples, and a stratified subset of the adversarial boundary set under the `default`, `physics`, and `mixed` package sets, all four profiles, and both styles. They belong to `cargo test`: any failure is a test failure, and so is an unexpected transform error. The attribution test in the same file runs LowerAttributes where it preserves rendering and FlattenGroups with `preserve_rendered_spacing: true` on the adversarial inputs, and fails when boundary separation was needed. A unit test in `argument_capture.rs` checks on the same adversarial subset that every separator is needed: without it, or with an empty group in place of a wrapping group, the output reparses differently.
 - **The round-trip check** (`transform_contract --round-trip`) runs the same checks on every configured dataset and the full adversarial set. It is part of the full transform check before merging, and any failure, including a transform failure, fails it. See [Round-Trip Check](regression/README.md#round-trip-check).
 
+## Fuzzing
+
+`fuzz/` holds [cargo-fuzz](https://rust-fuzz.github.io/book/cargo-fuzz.html) targets that run under AddressSanitizer. It is a separate, nightly-only workspace: workspace builds, clippy, CI, and releases do not include it, so build it after changing the internal APIs it uses. Fuzz after significant changes to the lexer, parser, or serializer.
+
+| Target | Property |
+| --- | --- |
+| `parse` | Strict and lenient parsing of arbitrary UTF-8 neither panics nor breaks memory safety, and the parser that reuses scratch buffers agrees with the allocating one |
+| `round_trip` | Every complete input passes the [structural round-trip checks](#structural-round-trips) under all package sets, profiles, and styles; a profile whose rule rejects malformed content is skipped |
+
+```bash
+cargo install cargo-fuzz
+mkdir -p fuzz/corpus/parse
+cargo +nightly fuzz run parse fuzz/corpus/parse fuzz/seeds -- -max_total_time=300
+```
+
+`fuzz/seeds` holds about twenty handwritten inputs, chosen for coverage and shared by both targets; inputs found by a run go to the ignored `fuzz/corpus/`. A failing input is written to `fuzz/artifacts/<target>/`. Reduce it with `cargo +nightly fuzz tmin <target> <file>` and add the result to the matching test suite with the fix, rather than to `fuzz/seeds`.
+
 ## Hooks and CI
 
 [Pre-commit hooks](.pre-commit-config.yaml) run Rust formatting, clippy, and parser regression refresh for Rust changes. Refresh may update tracked parser summaries; review those changes. Hooks do not run the unit-test suite or `transform_contract`.
 
-[CI](.github/workflows/ci.yml) runs the Rust checks above, verifies the parser probe dataset against its tracked baseline, builds and imports a Python wheel, and rebuilds WASM for TypeScript and Node checks. The Python wheel smoke check verifies installation and parser construction, not the full Python API. The fast round-trip tests run as part of the workspace tests. The full transform corpus check, including the round-trip check, remains manual.
+[CI](.github/workflows/ci.yml) runs the Rust checks above, verifies the parser probe dataset against its tracked baseline, builds and imports a Python wheel, and rebuilds WASM for TypeScript and Node checks. The Python wheel smoke check verifies installation and parser construction, not the full Python API. The fast round-trip tests run as part of the workspace tests. CI also runs `transform_contract --round-trip` on `lf80m-benchmarks` and the full adversarial set. The other corpora are not checked in CI, so the full `transform_contract` run before merging remains manual.
 
 ## Coverage
 

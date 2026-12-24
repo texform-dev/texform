@@ -28,6 +28,8 @@ jobs:
       - run: cargo test --workspace
       - name: Parser regression verify
         run: cargo run --release -p texform-regression --bin parser_regression -- verify --dataset lf80m-benchmarks
+      - name: Transform contract and round-trip check
+        run: cargo run --release -p texform-regression --bin transform_contract -- --round-trip --dataset lf80m-benchmarks --dry-run
 
   python-binding:
     runs-on: ubuntu-latest
