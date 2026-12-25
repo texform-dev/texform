@@ -7,7 +7,6 @@ publish = false
 
 [dependencies]
 texform-core.workspace = true
-texform.workspace = true
 texform-interface.workspace = true
 texform-knowledge.workspace = true
 texform-transform.workspace = true

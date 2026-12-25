@@ -749,6 +749,22 @@ fn string_to_dto_token(value: &str) -> String {
     }
 }
 
+/// Host-language description of a node's immediate parent slot.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct NodeSlotDto {
+    pub kind: &'static str,
+    pub index: Option<usize>,
+}
+
+impl From<crate::NodeSlot> for NodeSlotDto {
+    fn from(slot: crate::NodeSlot) -> Self {
+        Self {
+            kind: slot.as_str(),
+            index: slot.index(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -914,21 +930,5 @@ mod tests {
         assert_eq!(dto.attributes[1].consumed.prefixes, 4);
         assert_eq!(dto.attributes[1].redundant.declaratives, 5);
         assert_eq!(dto.attributes[1].emitted.prefixes, 8);
-    }
-}
-
-/// Host-language description of a node's immediate parent slot.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-pub struct NodeSlotDto {
-    pub kind: &'static str,
-    pub index: Option<usize>,
-}
-
-impl From<crate::NodeSlot> for NodeSlotDto {
-    fn from(slot: crate::NodeSlot) -> Self {
-        Self {
-            kind: slot.as_str(),
-            index: slot.index(),
-        }
     }
 }

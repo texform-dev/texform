@@ -1270,7 +1270,6 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "tempfile",
- "texform",
  "texform-core",
  "texform-interface",
  "texform-knowledge",
