@@ -1168,7 +1168,7 @@ dependencies = [
 
 [[package]]
 name = "texform"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "proptest",
  "serde",
@@ -1183,14 +1183,14 @@ dependencies = [
 
 [[package]]
 name = "texform-argspec"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "texform-interface",
 ]
 
 [[package]]
 name = "texform-cli"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "ariadne",
  "clap",
@@ -1201,7 +1201,7 @@ dependencies = [
 
 [[package]]
 name = "texform-core"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "ecow",
  "rustc-hash",
@@ -1216,7 +1216,7 @@ dependencies = [
 
 [[package]]
 name = "texform-interface"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "serde",
  "tsify-next",
@@ -1225,7 +1225,7 @@ dependencies = [
 
 [[package]]
 name = "texform-knowledge"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "serde",
  "serde_yaml",
@@ -1236,7 +1236,7 @@ dependencies = [
 
 [[package]]
 name = "texform-knowledge-macros"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1246,7 +1246,7 @@ dependencies = [
 
 [[package]]
 name = "texform-python"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "pyo3",
  "pythonize",
@@ -1258,7 +1258,7 @@ dependencies = [
 
 [[package]]
 name = "texform-regression"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -1279,7 +1279,7 @@ dependencies = [
 
 [[package]]
 name = "texform-transform"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "rustc-hash",
  "serde",
@@ -1290,7 +1290,7 @@ dependencies = [
 
 [[package]]
 name = "texform-wasm"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "js-sys",
  "serde",
