@@ -4,6 +4,37 @@ All notable changes to TeXForm are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). A single version number covers the Rust crate ([crates.io](https://crates.io/crates/texform)), the Python package ([PyPI](https://pypi.org/project/texform/)), and the JavaScript package ([npm](https://www.npmjs.com/package/texform)).
 
+## [0.12.1] - 2026-12-29
+
+This release makes normalization three to four times faster and brings the handling of dimensions, scripts, and row breaks closer to LaTeX. Lengths such as `0.9\textwidth` now parse, `\sp` and `\sb` work as `^` and `_`, and several cases where TeXForm wrote LaTeX that does not compile are fixed. The command-line tool can now be installed as a prebuilt binary. Normalized output changes for about 8% of the regression formulas, almost always only because ignored spaces in column specifications are removed.
+
+### Changed
+
+- Normalization is three to four times faster than in 0.12.0. With the `Corpus` profile on a single core, the average time per formula drops from about 19 µs to 5 µs on `unimer` and from 31 µs to 8 µs on `lf80m-benchmarks`; the command-line tool, which also reads and writes the formulas, is about three times faster. Formulas with very many brace groups gain much more: `{x}` repeated 2,048 times drops from 1.3 s to a few milliseconds.
+- Normalization now removes the spaces between columns in a column specification, which LaTeX and MathJax ignore, so `{c c | l}` and `{cc|l}` give the same output. Spaces inside braces, as in `@{ }` and `p{1 cm}`, are kept, and a specification with a backslash outside braces is left unchanged.
+- The parser now reports an error when `\\` is directly followed by a bracket that is not a length, such as `\\[a,b]`, as TeX, MathJax, and KaTeX do. It previously read the bracket as content of the next row. To start a row with a bracket, put `{}` before it.
+- The rewrite iteration limit `max_iterations` can no longer be `0`, which previously could cause a panic. Python and JavaScript raise `ConfigError` and `TexformConfigError`. In Rust, the type of `RewriteConfig::max_iterations` changes from `usize` to `NonZeroUsize`, so code that sets it needs `NonZeroUsize::new(n)`.
+
+### Added
+
+- Dimension arguments now accept length commands, with an optional sign and factor, and TeX's `true` units. Formulas such as `\hspace{0.9\textwidth}`, `\kern-\parindent`, and `\\[2truecm]` therefore parse. Any command name is accepted, so lengths defined in your document work too; as in LaTeX, `\\ [\alpha]` in an `array` now reads `\alpha` as the row spacing. Stretchable lengths (`1em plus 1em`) and `\dimexpr` are still not supported.
+- The parser now supports `\sp` and `\sb`, the LaTeX kernel's alternative names for `^` and `_`. `x\sp2` is parsed as a superscript and written as `x ^ { 2 }`; previously `\sp` was an unknown command. Because the names are now reserved, custom commands cannot be called `sp` or `sb`.
+- The command-line tool is now available as a prebuilt binary for Linux and macOS (x86-64 and ARM64) and Windows (x86-64). Download it from GitHub Releases or run `cargo binstall texform-cli`; neither needs a local build.
+- The `texform info` command now also accepts a Unicode character, to find out which commands produce it. For example, `texform info 'α'` lists `\alpha` and, from `upgreek`, `\upalpha`. Previously it accepted only command and environment names.
+- Package listings now include the number of characters and delimiters in each package, in the `texform packages` command, Python `list_packages()`, JavaScript `listPackages()`, and Rust `list_packages()`. Previously `upgreek`, which defines only characters, looked empty.
+
+### Fixed
+
+- Serialization no longer adds braces around the dimension of TeX primitives such as `\kern`, `\hskip`, `\mkern`, `\raise`, and `\lower`. `\kern 1pt` was written as `\kern {1pt}`, which LaTeX rejects.
+- Compact style no longer removes script braces that LaTeX needs. `x_{\tan}` was written as `x_\tan`, which LaTeX rejects, and `x_{\neq}` as `x_\neq`, which puts only part of the symbol in the script. Braces are still omitted where that is safe, as in `x_\alpha`.
+- Serialization no longer inserts an empty group before a script in the first two arguments of `\sideset`. In `\sideset{}{_m}\sum`, that group kept the script from attaching to the operator.
+- The `Corpus` and `Equiv` profiles no longer remove the braces around a comma inside a number. `1{,}000` was written as `1 , 000`, which reads as two numbers.
+- The parser now reports an invalid command argument once. `\hspace{\foo bar}` previously produced a second, misleading error about the closing brace.
+- Parsing with `abort_on_error` disabled no longer takes exponential time on some short, deeply nested invalid formulas.
+- `count_targets` (Rust and Python) now counts `\left`, `\right`, and delimiter commands that follow them, such as `\langle` in `\left\langle`. They were previously missing from the result.
+- Building a knowledge base now fails with `InvalidName` if a custom item is named `end`, or is named `left`, `right`, or `begin` and allowed in math mode. The parser handles these names itself, so such definitions were silently ignored.
+- Normalization no longer adds an unneeded `{}` between a command such as `\small` and a following Unicode space such as U+3000.
+
 ## [0.12.0] - 2026-11-29
 
 This release broadens TeXForm's LaTeX package coverage for real-world formulas. Five packages (`mathtools`, `upgreek`, `cancel`, `extpfeil`, and `textcomp`) join the default knowledge base, `ams` and `base` recognize amsmath and LaTeX kernel commands that MathJax lacks, and new rewrite rules normalize the added environments and commands; together they cut strict (`reject_unknown`) parse failures across the regression datasets from 1.95% to 1.51%. Packages now load in caller order like LaTeX `\usepackage`, infix commands such as `\over` stop at alignment cells, rows, and `\middle` segments instead of swallowing them, and `normalize` reaches a fixed point in a single call. Caller-ordered package loading and a few API renames are breaking; see **Changed** and **Added**.
